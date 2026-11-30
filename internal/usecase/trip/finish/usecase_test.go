@@ -26,6 +26,7 @@ var (
 type fixture struct {
 	logger     *Mocklogger
 	repository *MocktripRepository
+	tx         *MocktxManager
 	metrics    *Mockmetrics
 	usecase    *finish.Usecase
 }
@@ -35,22 +36,16 @@ func newFixture(t *testing.T) *fixture {
 
 	ctrl := gomock.NewController(t)
 
-	txManager := NewMocktxManager(ctrl)
-	txManager.EXPECT().
-		Do(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
-			return fn(ctx)
-		})
-
 	f := &fixture{
 		logger:     NewMocklogger(ctrl),
 		repository: NewMocktripRepository(ctrl),
+		tx:         NewMocktxManager(ctrl),
 		metrics:    NewMockmetrics(ctrl),
 	}
 
 	f.usecase = finish.New(
 		f.repository,
-		txManager,
+		f.tx,
 		f.metrics,
 		f.logger,
 		func() time.Time { return now },
@@ -59,13 +54,14 @@ func newFixture(t *testing.T) *fixture {
 	return f
 }
 
-func activeTrip() tripdomain.Trip {
-	return tripdomain.Trip{ID: tripID, Status: tripdomain.StatusActive, StartedAt: started, UpdatedAt: started}
+func runTransaction(ctx context.Context, fn func(context.Context) error) error {
+	return fn(ctx)
 }
 
 func TestExecute(t *testing.T) {
 	t.Parallel()
-	completed := activeTrip()
+	active := tripdomain.Trip{ID: tripID, Status: tripdomain.StatusActive, StartedAt: started, UpdatedAt: started}
+	completed := active
 	completed.Status = tripdomain.StatusCompleted
 	completed.FinishedAt = &now
 	completed.UpdatedAt = now
@@ -78,9 +74,14 @@ func TestExecute(t *testing.T) {
 		{
 			name: "finish active trip",
 			setup: func(f *fixture) {
-				f.repository.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(activeTrip(), nil)
-				f.repository.EXPECT().Finish(gomock.Any(), completed).Return(nil)
-				f.repository.EXPECT().AddCompletedHistory(gomock.Any(), tripID).Return(nil)
+				type txKey struct{}
+				txCtx := context.WithValue(t.Context(), txKey{}, true)
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, fn func(context.Context) error) error {
+					return fn(txCtx)
+				})
+				f.repository.EXPECT().GetByIDForUpdate(txCtx, tripID).Return(active, nil)
+				f.repository.EXPECT().Finish(txCtx, completed).Return(nil)
+				f.repository.EXPECT().AddCompletedHistory(txCtx, tripID).Return(nil)
 				f.metrics.EXPECT().TripCompleted(gomock.Any())
 				f.logger.EXPECT().InfoContext(gomock.Any(), "trip completed", "trip_id", tripID.String())
 			},
@@ -89,6 +90,7 @@ func TestExecute(t *testing.T) {
 		{
 			name: "already completed",
 			setup: func(f *fixture) {
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
 				f.repository.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(completed, nil)
 			},
 			wantErr: tripdomain.ErrTripCompleted,
@@ -96,6 +98,7 @@ func TestExecute(t *testing.T) {
 		{
 			name: "trip not found",
 			setup: func(f *fixture) {
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
 				f.repository.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(tripdomain.Trip{}, tripdomain.ErrTripNotFound)
 			},
 			wantErr: tripdomain.ErrTripNotFound,
@@ -103,7 +106,8 @@ func TestExecute(t *testing.T) {
 		{
 			name: "another request finished the trip first",
 			setup: func(f *fixture) {
-				f.repository.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(activeTrip(), nil)
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
+				f.repository.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(active, nil)
 				f.repository.EXPECT().Finish(gomock.Any(), completed).Return(tripdomain.ErrTripCompleted)
 			},
 			wantErr: tripdomain.ErrTripCompleted,
@@ -111,9 +115,25 @@ func TestExecute(t *testing.T) {
 		{
 			name: "cannot save history",
 			setup: func(f *fixture) {
-				f.repository.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(activeTrip(), nil)
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
+				f.repository.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(active, nil)
 				f.repository.EXPECT().Finish(gomock.Any(), completed).Return(nil)
 				f.repository.EXPECT().AddCompletedHistory(gomock.Any(), tripID).Return(errStorage)
+			},
+			wantErr: errStorage,
+		},
+		{
+			name: "commit fails after saving history",
+			setup: func(f *fixture) {
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+					if err := fn(ctx); err != nil {
+						return err
+					}
+					return errStorage
+				})
+				f.repository.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(active, nil)
+				f.repository.EXPECT().Finish(gomock.Any(), completed).Return(nil)
+				f.repository.EXPECT().AddCompletedHistory(gomock.Any(), tripID).Return(nil)
 			},
 			wantErr: errStorage,
 		},
@@ -123,7 +143,7 @@ func TestExecute(t *testing.T) {
 			f := newFixture(t)
 			tt.setup(f)
 
-			got, err := f.usecase.Execute(context.Background(), tripID)
+			got, err := f.usecase.Execute(t.Context(), tripID)
 			require.ErrorIs(t, err, tt.wantErr)
 			assert.Equal(t, tt.want, got)
 		})

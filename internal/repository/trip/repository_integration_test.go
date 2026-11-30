@@ -48,7 +48,11 @@ func runTests(m *testing.M) int {
 
 	var migrated bool
 
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('trip_positions') IS NOT NULL`).Scan(&migrated); err != nil || !migrated {
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('trip_positions') IS NOT NULL`).Scan(&migrated); err != nil {
+		os.Stderr.WriteString("check trip_positions migration: " + err.Error() + "\n")
+		return 1
+	}
+	if !migrated {
 		os.Stderr.WriteString("table trip_positions not found: run `make migrate`\n")
 		return 1
 	}

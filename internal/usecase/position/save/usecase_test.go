@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/Mentigen/go-labs/internal/domain/trip"
@@ -41,13 +42,8 @@ func newFixture(t *testing.T) *fixture {
 	return f
 }
 
-func (f *fixture) expectTransaction(commitErr error) {
-	f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
-		if err := fn(ctx); err != nil {
-			return err
-		}
-		return commitErr
-	})
+func runTransaction(ctx context.Context, fn func(context.Context) error) error {
+	return fn(ctx)
 }
 
 func TestExecute(t *testing.T) {
@@ -58,79 +54,82 @@ func TestExecute(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		in      trip.PositionInput
 		setup   func(*fixture)
 		want    trip.Position
-		wantErr assert.ErrorAssertionFunc
+		wantErr error
 	}{
 		{
 			name: "save point and cancel pending request",
-			in:   input,
 			setup: func(f *fixture) {
-				f.expectTransaction(nil)
-				f.repository.EXPECT().SavePosition(gomock.Any(), position).Return(saved, nil)
+				type txKey struct{}
+				txCtx := context.WithValue(t.Context(), txKey{}, true)
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, fn func(context.Context) error) error {
+					return fn(txCtx)
+				})
+				f.repository.EXPECT().SavePosition(txCtx, position).Return(saved, nil)
 				f.pending.EXPECT().Cancel(tripID)
 				f.metrics.EXPECT().PositionSaved(gomock.Any())
 			},
-			want: saved, wantErr: assert.NoError,
+			want: saved,
 		},
 		{
-			name: "reject a timestamp two minutes in the future",
-			in:   trip.PositionInput{Coordinates: point, RecordedAt: at.Add(2 * time.Minute)},
-			wantErr: func(t assert.TestingT, err error, _ ...any) bool {
-				var validation *trip.ValidationError
-				return assert.ErrorAs(t, err, &validation) && assert.Equal(t, "recorded_at", validation.Field)
-			},
-		},
-		{
-			name: "trip not found", in: input,
+			name: "trip not found",
 			setup: func(f *fixture) {
-				f.expectTransaction(nil)
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
 				f.repository.EXPECT().SavePosition(gomock.Any(), position).Return(trip.Position{}, trip.ErrTripNotFound)
 			},
-			wantErr: errorIs(trip.ErrTripNotFound),
+			wantErr: trip.ErrTripNotFound,
 		},
 		{
-			name: "trip already completed", in: input,
+			name: "trip already completed",
 			setup: func(f *fixture) {
-				f.expectTransaction(nil)
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
 				f.repository.EXPECT().SavePosition(gomock.Any(), position).Return(trip.Position{}, trip.ErrTripCompleted)
 			},
-			wantErr: errorIs(trip.ErrTripCompleted),
+			wantErr: trip.ErrTripCompleted,
 		},
 		{
-			name: "cannot insert point", in: input,
+			name: "cannot insert point",
 			setup: func(f *fixture) {
-				f.expectTransaction(nil)
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
 				f.repository.EXPECT().SavePosition(gomock.Any(), position).Return(trip.Position{}, assert.AnError)
 			},
-			wantErr: errorIs(assert.AnError),
+			wantErr: assert.AnError,
 		},
 		{
-			name: "commit fails after insert", in: input,
+			name: "commit fails after insert",
 			setup: func(f *fixture) {
-				f.expectTransaction(assert.AnError)
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+					if err := fn(ctx); err != nil {
+						return err
+					}
+					return assert.AnError
+				})
 				f.repository.EXPECT().SavePosition(gomock.Any(), position).Return(saved, nil)
 			},
-			wantErr: errorIs(assert.AnError),
+			wantErr: assert.AnError,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newFixture(t)
-			if tt.setup != nil {
-				tt.setup(f)
-			}
+			tt.setup(f)
 
-			got, err := f.usecase.Execute(t.Context(), tripID, tt.in)
-			tt.wantErr(t, err)
+			got, err := f.usecase.Execute(t.Context(), tripID, input)
+			require.ErrorIs(t, err, tt.wantErr)
 			assert.Equal(t, tt.want, got)
 		})
 	}
 }
 
-func errorIs(want error) assert.ErrorAssertionFunc {
-	return func(t assert.TestingT, err error, args ...any) bool {
-		return assert.ErrorIs(t, err, want, args...)
-	}
+func TestExecuteRejectsFutureTimestamp(t *testing.T) {
+	f := newFixture(t)
+	input := trip.PositionInput{Coordinates: point, RecordedAt: at.Add(2 * time.Minute)}
+
+	got, err := f.usecase.Execute(t.Context(), tripID, input)
+
+	var validation *trip.ValidationError
+	require.ErrorAs(t, err, &validation)
+	assert.Equal(t, "recorded_at", validation.Field)
+	assert.Equal(t, trip.Position{}, got)
 }

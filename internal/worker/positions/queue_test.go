@@ -14,16 +14,32 @@ import (
 
 var testTime = time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 
-func candidate(n int) model.StaleTrip {
-	id := uuid.UUID{}
-	id[14], id[15] = byte((n/256)&255), byte(n&255)
-	return model.StaleTrip{ID: id, DriverID: id, PositionAt: testTime.Add(time.Duration(n) * time.Second), UpdatedAt: testTime}
+func candidate(n byte) model.StaleTrip {
+	return model.StaleTrip{
+		ID: uuid.UUID{15: n}, DriverID: uuid.UUID{0: 1, 15: n},
+		PositionAt: testTime.Add(time.Duration(n) * time.Second), UpdatedAt: testTime,
+	}
+}
+
+func drainQueue(t *testing.T, q *queue) []model.StaleTrip {
+	t.Helper()
+	q.close()
+	var trips []model.StaleTrip
+	for {
+		item, ok := q.take(t.Context())
+		if !ok {
+			return trips
+		}
+		trips = append(trips, item.trip)
+	}
 }
 
 func TestQueueAdd(t *testing.T) {
 	first, second, third, fourth := candidate(1), candidate(2), candidate(3), candidate(4)
 	tied := second
 	tied.PositionAt = first.PositionAt
+	refreshed := second
+	refreshed.PositionAt = fourth.PositionAt
 	tests := []struct {
 		name         string
 		waiting      []model.StaleTrip
@@ -45,7 +61,7 @@ func TestQueueAdd(t *testing.T) {
 			wantResult: resultDropped, wantOrder: []model.StaleTrip{first, second, third},
 		},
 		{
-			name: "duplicate keeps its place", waiting: []model.StaleTrip{first, second}, in: second,
+			name: "duplicate preserves the original trip", waiting: []model.StaleTrip{first, second}, in: refreshed,
 			wantResult: resultDuplicate, wantOrder: []model.StaleTrip{first, second},
 		},
 		{
@@ -64,13 +80,8 @@ func TestQueueAdd(t *testing.T) {
 			assert.Equal(t, tt.wantResult, result)
 			assert.Equal(t, tt.wantEviction, evicted)
 
-			q.close()
-			require.Equal(t, len(tt.wantOrder), q.size())
-			for _, want := range tt.wantOrder {
-				task, ok := q.take(t.Context())
-				require.True(t, ok)
-				assert.Equal(t, want, task.trip)
-			}
+			assert.Equal(t, len(tt.wantOrder), q.size())
+			assert.Equal(t, tt.wantOrder, drainQueue(t, q))
 		})
 	}
 }

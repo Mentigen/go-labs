@@ -14,21 +14,47 @@ import (
 
 func TestExecute(t *testing.T) {
 	id := uuid.MustParse("11111111-1111-1111-1111-111111111111")
-	route := []trip.Position{{ID: 1, TripID: id}, {ID: 2, TripID: id}}
+	first := trip.Position{ID: 7, TripID: id}
+	second := trip.Position{ID: 2, TripID: id}
 	tests := []struct {
 		name    string
+		setup   func(*Mockrepository)
 		want    []trip.Position
 		wantErr error
 	}{
-		{name: "trip has no points", want: []trip.Position{}},
-		{name: "return points in route order", want: route},
-		{name: "trip not found", wantErr: trip.ErrTripNotFound},
-		{name: "cannot read positions", wantErr: assert.AnError},
+		{
+			name: "trip has no points",
+			setup: func(repo *Mockrepository) {
+				repo.EXPECT().ListPositions(gomock.Any(), id).Return([]trip.Position{}, nil)
+			},
+			want: []trip.Position{},
+		},
+		{
+			name: "return points in route order",
+			setup: func(repo *Mockrepository) {
+				repo.EXPECT().ListPositions(gomock.Any(), id).Return([]trip.Position{first, second}, nil)
+			},
+			want: []trip.Position{first, second},
+		},
+		{
+			name: "trip not found",
+			setup: func(repo *Mockrepository) {
+				repo.EXPECT().ListPositions(gomock.Any(), id).Return(nil, trip.ErrTripNotFound)
+			},
+			wantErr: trip.ErrTripNotFound,
+		},
+		{
+			name: "cannot read positions",
+			setup: func(repo *Mockrepository) {
+				repo.EXPECT().ListPositions(gomock.Any(), id).Return(nil, assert.AnError)
+			},
+			wantErr: assert.AnError,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			repo := NewMockrepository(gomock.NewController(t))
-			repo.EXPECT().ListPositions(gomock.Any(), id).Return(tt.want, tt.wantErr)
+			tt.setup(repo)
 
 			got, err := list.New(repo).Execute(t.Context(), id)
 			require.ErrorIs(t, err, tt.wantErr)

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -14,15 +13,6 @@ import (
 
 	"github.com/Mentigen/go-labs/internal/infra/telemetry"
 )
-
-func decode(t *testing.T, buffer *bytes.Buffer) map[string]any {
-	t.Helper()
-
-	record := map[string]any{}
-	require.NoError(t, json.Unmarshal(bytes.TrimSpace(buffer.Bytes()), &record))
-
-	return record
-}
 
 func TestLoggerTraceFields(t *testing.T) {
 	ctx, span := sdktrace.NewTracerProvider().Tracer("test").Start(t.Context(), "operation")
@@ -46,14 +36,15 @@ func TestLoggerTraceFields(t *testing.T) {
 
 			logger.With("component", "test").InfoContext(tt.ctx, "trip completed")
 
-			record := decode(t, &buffer)
+			var record map[string]any
+			require.NoError(t, json.Unmarshal(buffer.Bytes(), &record))
 			assert.Equal(t, tt.traceID, record["trace_id"])
 			assert.Equal(t, tt.spanID, record["span_id"])
 			assert.Equal(t, "trip-service", record["service"])
 			assert.Equal(t, "test", record["component"])
 			assert.Equal(t, "INFO", record["level"])
 			assert.Equal(t, "trip completed", record["msg"])
-			assert.True(t, strings.HasSuffix(record["time"].(string), "Z"))
+			assert.Regexp(t, `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$`, record["time"])
 		})
 	}
 }
@@ -67,5 +58,5 @@ func TestLoggerHonoursLevel(t *testing.T) {
 
 	logger.InfoContext(context.Background(), "hidden")
 
-	assert.Equal(t, 0, buffer.Len(), "info record must be dropped at warn level: %s", buffer.String())
+	assert.Empty(t, buffer.String())
 }

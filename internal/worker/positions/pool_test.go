@@ -2,7 +2,9 @@ package positions
 
 import (
 	"context"
+	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,328 +23,328 @@ import (
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
 type fixture struct {
-	pool        *Pool
-	repo        *Mockrepository
-	gateway     *Mockgateway
-	metrics     *Mockmetrics
-	ticks       chan time.Time
-	scanStopped chan struct{}
+	pool    *Pool
+	repo    *Mockrepository
+	gateway *Mockgateway
+	metrics *Mockmetrics
 }
 
 func newFixture(t *testing.T, workers, capacity int) *fixture {
 	t.Helper()
 	ctrl := gomock.NewController(t)
-	repo, gateway, metrics, logger := NewMockrepository(ctrl), NewMockgateway(ctrl), NewMockmetrics(ctrl), NewMocklogger(ctrl)
-	clock, ticker := NewMockClock(ctrl), NewMockTicker(ctrl)
-	ticks := make(chan time.Time, 2)
-	clock.EXPECT().Now().Return(testTime).AnyTimes()
-	clock.EXPECT().NewTicker(time.Second).Return(ticker).MaxTimes(1)
-	ticker.EXPECT().C().Return((<-chan time.Time)(ticks)).AnyTimes()
-	scanStopped := make(chan struct{})
-	ticker.EXPECT().Stop().Do(func() { close(scanStopped) }).MaxTimes(1)
-	logger.EXPECT().InfoContext(gomock.Any(), gomock.Any()).AnyTimes()
-	logger.EXPECT().WarnContext(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
-	logger.EXPECT().WarnContext(gomock.Any(), gomock.Any()).AnyTimes()
-	metrics.EXPECT().RequestDuration(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
-	p := New(Config{Interval: time.Second, StaleAfter: time.Minute, RequestTimeout: time.Second, Workers: workers, QueueSize: capacity, BatchSize: 100},
-		repo, gateway, metrics, logger, noop.NewTracerProvider().Tracer("test"), clock)
-	return &fixture{pool: p, repo: repo, gateway: gateway, metrics: metrics, ticks: ticks, scanStopped: scanStopped}
+	f := &fixture{
+		repo:    NewMockrepository(ctrl),
+		gateway: NewMockgateway(ctrl),
+		metrics: NewMockmetrics(ctrl),
+	}
+	cfg := Config{
+		Interval: time.Second, StaleAfter: time.Minute, RequestTimeout: time.Minute,
+		Workers: workers, QueueSize: capacity, BatchSize: 2,
+	}
+	f.pool = New(cfg, f.repo, f.gateway, f.metrics, slog.New(slog.DiscardHandler), noop.NewTracerProvider().Tracer("test"), RealClock{})
+	return f
 }
 
-func start(t *testing.T, p *Pool) {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	p.Start(ctx)
-	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer stopCancel()
-		assert.NoError(t, p.Stop(stopCtx))
-		cancel()
-	})
+func (f *fixture) expectFirstPage() *gomock.Call {
+	return f.repo.EXPECT().StaleTrips(gomock.Any(), time.Minute, time.Time{}, (*model.PositionCursor)(nil), 2)
 }
 
-func receive[T any](t *testing.T, ch <-chan T) T {
-	t.Helper()
-	select {
-	case value := <-ch:
-		return value
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "timed out waiting for test event")
-	}
-	var zero T
-	return zero
+func (f *fixture) expectSuccess(trip model.StaleTrip) *gomock.Call {
+	f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), trip).Return(true, nil)
+	f.gateway.EXPECT().RequestPosition(gomock.Any(), trip.ID, trip.DriverID).Return(nil)
+	f.metrics.EXPECT().RequestDuration(gomock.Any(), resultSuccess, gomock.Any())
+	return f.metrics.EXPECT().RequestFinished(gomock.Any(), resultSuccess)
 }
 
-func expectPage(f *fixture, first, last int) {
-	trips := make([]model.StaleTrip, 0, last-first+1)
-	for n := first; n <= last; n++ {
-		trips = append(trips, candidate(n))
+func (f *fixture) enqueue(trips ...model.StaleTrip) {
+	for _, trip := range trips {
+		f.pool.queue.add(trip, trace.SpanContext{})
 	}
-	var cutoff time.Time
-	var cursor *model.PositionCursor
-	if first > 1 {
-		previous := candidate(first - 1)
-		cutoff = testTime
-		cursor = &model.PositionCursor{PositionAt: previous.PositionAt, ID: previous.ID}
-	}
-	f.repo.EXPECT().StaleTrips(gomock.Any(), time.Minute, cutoff, cursor, f.pool.cfg.BatchSize).
-		Return(model.StalePage{Trips: trips, Cutoff: testTime}, nil)
 }
 
 func TestScanOnce(t *testing.T) {
+	first, second, third := candidate(1), candidate(2), candidate(3)
+	fourth, fifth := candidate(4), candidate(5)
 	tests := []struct {
-		name                              string
-		capacity                          int
-		setup                             func(*fixture)
-		wantRows, wantQueued, wantDropped int
+		name     string
+		capacity int
+		setup    func(*fixture)
+		want     []model.StaleTrip
 	}{
 		{
-			name: "read all pages", capacity: 300,
+			name: "next page uses the cutoff and last trip of the previous page", capacity: 5,
 			setup: func(f *fixture) {
-				expectPage(f, 1, 100)
-				expectPage(f, 101, 200)
-				expectPage(f, 201, 250)
+				afterSecond := &model.PositionCursor{PositionAt: second.PositionAt, ID: second.ID}
+				afterFourth := &model.PositionCursor{PositionAt: fourth.PositionAt, ID: fourth.ID}
+				gomock.InOrder(
+					f.expectFirstPage().Return(model.StalePage{Trips: []model.StaleTrip{first, second}, Cutoff: testTime}, nil),
+					f.repo.EXPECT().StaleTrips(gomock.Any(), time.Minute, testTime, afterSecond, 2).
+						Return(model.StalePage{Trips: []model.StaleTrip{third, fourth}, Cutoff: testTime}, nil),
+					f.repo.EXPECT().StaleTrips(gomock.Any(), time.Minute, testTime, afterFourth, 2).
+						Return(model.StalePage{Trips: []model.StaleTrip{fifth}, Cutoff: testTime}, nil),
+				)
+				f.metrics.EXPECT().RowsRead(gomock.Any(), 5)
+				f.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued).Times(5)
 			},
-			wantRows: 250, wantQueued: 250,
+			want: []model.StaleTrip{first, second, third, fourth, fifth},
 		},
 		{
-			name: "full queue drops a new trip and stops scan", capacity: 50,
-			setup:    func(f *fixture) { expectPage(f, 1, 100) },
-			wantRows: 100, wantQueued: 50, wantDropped: 1,
+			name: "full queue drops a newer trip and stops scanning", capacity: 1,
+			setup: func(f *fixture) {
+				f.expectFirstPage().Return(model.StalePage{Trips: []model.StaleTrip{first, second}, Cutoff: testTime}, nil)
+				f.metrics.EXPECT().RowsRead(gomock.Any(), 2)
+				f.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued)
+				f.metrics.EXPECT().StaleCheck(gomock.Any(), resultDropped)
+			},
+			want: []model.StaleTrip{first},
 		},
 		{
-			name: "older trip evicts a waiting trip and stops scan", capacity: 1,
+			name: "older trip evicts a waiting trip and stops scanning", capacity: 1,
 			setup: func(f *fixture) {
-				f.pool.cfg.BatchSize = 1
-				f.pool.queue.add(candidate(3), trace.SpanContext{})
-				expectPage(f, 1, 1)
+				f.enqueue(third)
+				f.expectFirstPage().Return(model.StalePage{Trips: []model.StaleTrip{first, second}, Cutoff: testTime}, nil)
+				f.metrics.EXPECT().RowsRead(gomock.Any(), 2)
+				f.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued)
+				f.metrics.EXPECT().StaleCheck(gomock.Any(), resultDropped)
 			},
-			wantRows: 1, wantQueued: 1, wantDropped: 1,
+			want: []model.StaleTrip{first},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newFixture(t, 1, tt.capacity)
 			tt.setup(f)
-			f.metrics.EXPECT().RowsRead(gomock.Any(), tt.wantRows)
-			f.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued).Times(tt.wantQueued)
-			f.metrics.EXPECT().StaleCheck(gomock.Any(), resultDropped).Times(tt.wantDropped)
 
 			f.pool.scanOnce(t.Context())
 
-			require.Equal(t, tt.wantQueued, f.pool.QueueSize())
-			first, ok := f.pool.queue.take(t.Context())
-			require.True(t, ok)
-			assert.Equal(t, candidate(1), first.trip)
+			assert.Equal(t, tt.want, drainQueue(t, f.pool.queue))
 		})
 	}
+}
+
+func slowPush(ctx context.Context, _, _ uuid.UUID) error {
+	time.Sleep(5 * time.Second)
+	return ctx.Err()
 }
 
 func TestWorkersAreBoundedAndDrain(t *testing.T) {
-	f := newFixture(t, 4, 20)
-	entered := make(chan struct{}, 8)
-	finished := make(chan string, 8)
-	release := make(chan struct{})
-	f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), gomock.Any()).Return(true, nil).Times(8)
-	f.gateway.EXPECT().RequestPosition(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, uuid.UUID, uuid.UUID) error {
-		entered <- struct{}{}
-		<-release
-		return nil
-	}).Times(8)
-	f.metrics.EXPECT().RequestFinished(gomock.Any(), gomock.Any()).Do(func(_ context.Context, result string) { finished <- result }).Times(8)
-	for n := 1; n <= 8; n++ {
-		f.pool.queue.add(candidate(n), trace.SpanContext{})
-	}
-	start(t, f.pool)
-	for range 4 {
-		receive(t, entered)
-	}
-	assert.EqualValues(t, 4, f.pool.ActiveWorkers())
-	assert.Equal(t, 4, f.pool.QueueSize())
-	stopped := make(chan error, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	go func() { stopped <- f.pool.Stop(ctx) }()
-	receive(t, f.scanStopped)
-	close(release)
-	for range 8 {
-		assert.Equal(t, resultSuccess, receive(t, finished))
-	}
-	require.NoError(t, receive(t, stopped))
-	assert.Zero(t, f.pool.ActiveWorkers())
-	assert.Zero(t, f.pool.QueueSize())
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, 4, 8)
+		for n := byte(1); n <= 8; n++ {
+			trip := candidate(n)
+			f.enqueue(trip)
+			f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), trip).Return(true, nil)
+			f.gateway.EXPECT().RequestPosition(gomock.Any(), trip.ID, trip.DriverID).DoAndReturn(slowPush)
+		}
+		f.metrics.EXPECT().RequestDuration(gomock.Any(), resultSuccess, gomock.Any()).Times(8)
+		f.metrics.EXPECT().RequestFinished(gomock.Any(), resultSuccess).Times(8)
+
+		f.pool.Start(t.Context())
+		synctest.Wait()
+		assert.EqualValues(t, 4, f.pool.ActiveWorkers())
+		assert.Equal(t, 4, f.pool.QueueSize())
+
+		require.NoError(t, f.pool.Stop(t.Context()))
+		assert.Zero(t, f.pool.ActiveWorkers())
+		assert.Zero(t, f.pool.QueueSize())
+	})
 }
 
 func TestRepeatedTicksDoNotDuplicateInFlightRequest(t *testing.T) {
-	f := newFixture(t, 1, 3)
-	entered, release := make(chan struct{}), make(chan struct{})
-	scanned := make(chan struct{}, 2)
-	f.repo.EXPECT().StaleTrips(gomock.Any(), time.Minute, time.Time{}, (*model.PositionCursor)(nil), 100).
-		Return(model.StalePage{Trips: []model.StaleTrip{candidate(1)}, Cutoff: testTime}, nil).Times(2)
-	f.metrics.EXPECT().RowsRead(gomock.Any(), 1).Do(func(context.Context, int) { scanned <- struct{}{} }).Times(2)
-	f.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued)
-	f.metrics.EXPECT().StaleCheck(gomock.Any(), resultDuplicate)
-	f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), candidate(1)).Return(true, nil)
-	f.gateway.EXPECT().RequestPosition(gomock.Any(), candidate(1).ID, candidate(1).DriverID).
-		DoAndReturn(func(context.Context, uuid.UUID, uuid.UUID) error {
-			close(entered)
-			<-release
-			return nil
-		})
-	f.metrics.EXPECT().RequestFinished(gomock.Any(), resultSuccess)
-	start(t, f.pool)
-	defer close(release)
-	f.ticks <- testTime
-	receive(t, entered)
-	receive(t, scanned)
-	f.ticks <- testTime.Add(time.Second)
-	receive(t, scanned)
-	assert.Zero(t, f.pool.QueueSize())
-	assert.EqualValues(t, 1, f.pool.ActiveWorkers())
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, 1, 1)
+		trip := candidate(1)
+		f.expectFirstPage().Return(model.StalePage{Trips: []model.StaleTrip{trip}, Cutoff: testTime}, nil).Times(2)
+		f.metrics.EXPECT().RowsRead(gomock.Any(), 1).Times(2)
+		f.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued)
+		f.metrics.EXPECT().StaleCheck(gomock.Any(), resultDuplicate)
+		f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), trip).Return(true, nil)
+		f.gateway.EXPECT().RequestPosition(gomock.Any(), trip.ID, trip.DriverID).DoAndReturn(slowPush)
+		f.metrics.EXPECT().RequestDuration(gomock.Any(), resultSuccess, gomock.Any())
+		f.metrics.EXPECT().RequestFinished(gomock.Any(), resultSuccess)
+
+		f.pool.Start(t.Context())
+		time.Sleep(f.pool.cfg.Interval)
+		synctest.Wait()
+		require.EqualValues(t, 1, f.pool.ActiveWorkers())
+
+		time.Sleep(f.pool.cfg.Interval)
+		synctest.Wait()
+		assert.Zero(t, f.pool.QueueSize())
+		assert.EqualValues(t, 1, f.pool.ActiveWorkers())
+		require.NoError(t, f.pool.Stop(t.Context()))
+	})
 }
 
 func TestPoolCancel(t *testing.T) {
+	first, second := candidate(1), candidate(2)
 	tests := []struct {
-		name        string
-		setup       func(*fixture, chan struct{}, <-chan struct{})
-		cancelTrip  int
-		wantSuccess int
+		name   string
+		setup  func(*fixture)
+		cancel uuid.UUID
 	}{
 		{
-			name: "coordinate arrives while waiting", cancelTrip: 2, wantSuccess: 1,
-			setup: func(f *fixture, entered chan struct{}, release <-chan struct{}) {
-				f.pool.queue.add(candidate(1), trace.SpanContext{})
-				f.pool.queue.add(candidate(2), trace.SpanContext{})
-				f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), candidate(1)).Return(true, nil)
-				f.gateway.EXPECT().RequestPosition(gomock.Any(), candidate(1).ID, candidate(1).DriverID).
-					DoAndReturn(func(context.Context, uuid.UUID, uuid.UUID) error {
-						close(entered)
-						<-release
-						return nil
-					})
+			name: "coordinate arrives while waiting", cancel: second.ID,
+			setup: func(f *fixture) {
+				f.enqueue(first, second)
+				f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), first).Return(true, nil)
+				f.gateway.EXPECT().RequestPosition(gomock.Any(), first.ID, first.DriverID).DoAndReturn(slowPush)
+				f.metrics.EXPECT().RequestDuration(gomock.Any(), resultSuccess, gomock.Any())
+				f.metrics.EXPECT().RequestFinished(gomock.Any(), resultSuccess)
+				f.metrics.EXPECT().RequestFinished(gomock.Any(), resultCancelled)
 			},
 		},
 		{
-			name: "coordinate arrives during database check", cancelTrip: 1,
-			setup: func(f *fixture, entered chan struct{}, release <-chan struct{}) {
-				f.pool.queue.add(candidate(1), trace.SpanContext{})
-				f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), candidate(1)).
+			name: "coordinate arrives during database check", cancel: first.ID,
+			setup: func(f *fixture) {
+				f.enqueue(first)
+				f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), first).
 					DoAndReturn(func(context.Context, model.StaleTrip) (bool, error) {
-						close(entered)
-						<-release
+						time.Sleep(5 * time.Second)
 						return true, nil
 					})
+				f.metrics.EXPECT().RequestFinished(gomock.Any(), resultCancelled)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t, 1, 2)
+				tt.setup(f)
+				f.pool.Start(t.Context())
+				synctest.Wait()
+
+				f.pool.Cancel(tt.cancel)
+				f.pool.Cancel(tt.cancel)
+
+				assert.Zero(t, f.pool.QueueSize())
+				require.NoError(t, f.pool.Stop(t.Context()))
+			})
+		})
+	}
+}
+
+func TestWorkerContinuesAfterError(t *testing.T) {
+	first, next := candidate(1), candidate(2)
+	tests := []struct {
+		name  string
+		setup func(*fixture)
+	}{
+		{
+			name: "trip changed",
+			setup: func(f *fixture) {
+				f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), first).Return(false, nil)
+				gomock.InOrder(
+					f.metrics.EXPECT().RequestFinished(gomock.Any(), resultCancelled),
+					f.expectSuccess(next),
+				)
+			},
+		},
+		{
+			name: "database error",
+			setup: func(f *fixture) {
+				f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), first).Return(false, assert.AnError)
+				gomock.InOrder(
+					f.metrics.EXPECT().RequestFinished(gomock.Any(), resultError),
+					f.expectSuccess(next),
+				)
+			},
+		},
+		{
+			name: "push error",
+			setup: func(f *fixture) {
+				f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), first).Return(true, nil)
+				f.gateway.EXPECT().RequestPosition(gomock.Any(), first.ID, first.DriverID).Return(assert.AnError)
+				f.metrics.EXPECT().RequestDuration(gomock.Any(), resultError, gomock.Any())
+				gomock.InOrder(
+					f.metrics.EXPECT().RequestFinished(gomock.Any(), resultError),
+					f.expectSuccess(next),
+				)
 			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newFixture(t, 1, 2)
-			entered, release := make(chan struct{}), make(chan struct{})
-			tt.setup(f, entered, release)
-			f.metrics.EXPECT().RequestFinished(gomock.Any(), resultCancelled)
-			f.metrics.EXPECT().RequestFinished(gomock.Any(), resultSuccess).Times(tt.wantSuccess)
-			start(t, f.pool)
-			defer close(release)
-			receive(t, entered)
+			tt.setup(f)
+			f.enqueue(first, next)
+			f.pool.queue.close()
 
-			f.pool.Cancel(candidate(tt.cancelTrip).ID)
-			f.pool.Cancel(candidate(tt.cancelTrip).ID)
+			f.pool.work(t.Context())
 
 			assert.Zero(t, f.pool.QueueSize())
 		})
 	}
 }
 
-func TestWorkerContinuesAfterError(t *testing.T) {
-	tests := []struct {
-		name  string
-		setup func(*fixture, model.StaleTrip)
-		want  string
-	}{
-		{
-			name: "trip changed",
-			setup: func(f *fixture, trip model.StaleTrip) {
-				f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), trip).Return(false, nil)
-			},
-			want: resultCancelled,
-		},
-		{
-			name: "database error",
-			setup: func(f *fixture, trip model.StaleTrip) {
-				f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), trip).Return(false, assert.AnError)
-			},
-			want: resultError,
-		},
-		{
-			name: "push error",
-			setup: func(f *fixture, trip model.StaleTrip) {
-				f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), trip).Return(true, nil)
-				f.gateway.EXPECT().RequestPosition(gomock.Any(), trip.ID, trip.DriverID).Return(assert.AnError)
-			},
-			want: resultError,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			f := newFixture(t, 1, 2)
-			first, next := candidate(1), candidate(2)
-			tt.setup(f, first)
-			f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), next).Return(true, nil)
-			f.gateway.EXPECT().RequestPosition(gomock.Any(), next.ID, next.DriverID).Return(nil)
-			finished := make(chan string, 2)
-			f.metrics.EXPECT().RequestFinished(gomock.Any(), gomock.Any()).
-				Do(func(_ context.Context, result string) { finished <- result }).Times(2)
-			f.pool.queue.add(first, trace.SpanContext{})
-			f.pool.queue.add(next, trace.SpanContext{})
-
-			start(t, f.pool)
-
-			assert.Equal(t, tt.want, receive(t, finished))
-			assert.Equal(t, resultSuccess, receive(t, finished))
-		})
-	}
-}
-
 func TestStopDeadlineCancelsInFlightRequest(t *testing.T) {
-	f := newFixture(t, 1, 2)
-	entered := make(chan struct{})
-	f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), gomock.Any()).Return(true, nil)
-	f.gateway.EXPECT().RequestPosition(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _, _ uuid.UUID) error {
-		close(entered)
-		<-ctx.Done()
-		return ctx.Err()
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, 1, 1)
+		trip := candidate(1)
+		var requestCtx context.Context
+		f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), trip).Return(true, nil)
+		f.gateway.EXPECT().RequestPosition(gomock.Any(), trip.ID, trip.DriverID).
+			DoAndReturn(func(ctx context.Context, _, _ uuid.UUID) error {
+				requestCtx = ctx
+				<-ctx.Done()
+				return ctx.Err()
+			})
+		f.metrics.EXPECT().RequestDuration(gomock.Any(), resultError, gomock.Any())
+		f.metrics.EXPECT().RequestFinished(gomock.Any(), resultError)
+		f.enqueue(trip)
+		f.pool.Start(t.Context())
+		synctest.Wait()
+		require.NotNil(t, requestCtx)
+		require.NoError(t, requestCtx.Err())
+
+		shutdownCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		err := f.pool.Stop(shutdownCtx)
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, shutdownCtx.Err(), context.DeadlineExceeded)
+		synctest.Wait()
+		assert.ErrorIs(t, requestCtx.Err(), context.Canceled)
+		assert.Zero(t, f.pool.ActiveWorkers())
+		select {
+		case <-f.pool.done:
+		default:
+			t.Fatal("pool did not finish after cancelling the push")
+		}
 	})
-	f.metrics.EXPECT().RequestFinished(gomock.Any(), resultError)
-	f.pool.queue.add(candidate(1), trace.SpanContext{})
-	start(t, f.pool)
-	receive(t, entered)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	require.ErrorIs(t, f.pool.Stop(ctx), context.Canceled)
-	receive(t, f.pool.done)
-	assert.Zero(t, f.pool.ActiveWorkers())
 }
 
 func TestParentCancellationStopsBlockedScan(t *testing.T) {
-	f := newFixture(t, 2, 3)
-	entered := make(chan struct{})
-	f.repo.EXPECT().StaleTrips(gomock.Any(), time.Minute, time.Time{}, (*model.PositionCursor)(nil), 100).
-		DoAndReturn(func(ctx context.Context, _ time.Duration, _ time.Time, _ *model.PositionCursor, _ int) (model.StalePage, error) {
-			close(entered)
-			<-ctx.Done()
-			return model.StalePage{}, ctx.Err()
-		})
-	f.metrics.EXPECT().RowsRead(gomock.Any(), 0)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	f.pool.Start(ctx)
-	f.ticks <- testTime
-	receive(t, entered)
-	cancel()
-	receive(t, f.pool.done)
-	assert.Zero(t, f.pool.ActiveWorkers())
-	assert.Zero(t, f.pool.QueueSize())
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, 2, 3)
+		var scanCtx context.Context
+		f.expectFirstPage().
+			DoAndReturn(func(ctx context.Context, _ time.Duration, _ time.Time, _ *model.PositionCursor, _ int) (model.StalePage, error) {
+				scanCtx = ctx
+				<-ctx.Done()
+				return model.StalePage{}, ctx.Err()
+			})
+		f.metrics.EXPECT().RowsRead(gomock.Any(), 0)
+		parent, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		f.pool.Start(parent)
+		time.Sleep(f.pool.cfg.Interval)
+		synctest.Wait()
+		require.NotNil(t, scanCtx)
+
+		cancel()
+		synctest.Wait()
+
+		assert.ErrorIs(t, scanCtx.Err(), context.Canceled)
+		select {
+		case <-f.pool.done:
+		default:
+			t.Fatal("pool is still running after parent cancellation")
+		}
+		assert.Zero(t, f.pool.ActiveWorkers())
+		assert.Zero(t, f.pool.QueueSize())
+	})
 }
 
 func TestWorkerSpanLinksToScan(t *testing.T) {
@@ -351,17 +353,17 @@ func TestWorkerSpanLinksToScan(t *testing.T) {
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	t.Cleanup(func() { assert.NoError(t, provider.Shutdown(context.Background())) })
 	f.pool.tracer = provider.Tracer("test")
-	f.repo.EXPECT().StaleTrips(gomock.Any(), time.Minute, time.Time{}, (*model.PositionCursor)(nil), 100).
-		Return(model.StalePage{Trips: []model.StaleTrip{candidate(1)}, Cutoff: testTime}, nil)
+	trip := candidate(1)
+	f.expectFirstPage().Return(model.StalePage{Trips: []model.StaleTrip{trip}, Cutoff: testTime}, nil)
 	f.metrics.EXPECT().RowsRead(gomock.Any(), 1)
 	f.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued)
-	f.repo.EXPECT().PositionRequestNeeded(gomock.Any(), candidate(1)).Return(true, nil)
-	f.gateway.EXPECT().RequestPosition(gomock.Any(), candidate(1).ID, candidate(1).DriverID).Return(nil)
-	f.metrics.EXPECT().RequestFinished(gomock.Any(), resultSuccess)
-	f.pool.scanOnce(context.Background())
-	task, ok := f.pool.queue.take(context.Background())
+	f.expectSuccess(trip)
+
+	f.pool.scanOnce(t.Context())
+	f.pool.queue.close()
+	task, ok := f.pool.queue.take(t.Context())
 	require.True(t, ok)
-	f.pool.process(context.Background(), task)
+	f.pool.process(t.Context(), task)
 	spans := recorder.Ended()
 	require.Len(t, spans, 2)
 	scan, worker := spans[0], spans[1]

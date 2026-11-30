@@ -3,7 +3,6 @@ package push_test
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -20,84 +19,86 @@ import (
 	pushapi "github.com/Mentigen/go-labs/internal/generated/push"
 )
 
-func verifyCommand(t *testing.T, r *http.Request, requestID, tripID, driverID uuid.UUID) {
-	t.Helper()
-	assert.Equal(t, http.MethodPost, r.Method)
-	assert.Equal(t, "/api/v1/push", r.URL.Path)
-	assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
-	assert.NotEmpty(t, r.Header.Get("traceparent"))
-
-	var body pushapi.PushRequest
-	if assert.NoError(t, json.NewDecoder(r.Body).Decode(&body)) {
-		assert.Equal(t, requestID.String(), body.RequestId)
-		assert.Equal(t, driverID, body.RecipientId)
-		assert.Equal(t, pushapi.REQUESTPOSITION, body.Kind)
-		assert.Equal(t, &map[string]string{"trip_id": tripID.String()}, body.Data)
-	}
-}
-
 func TestRequestPosition(t *testing.T) {
 	t.Parallel()
 	requestID, driverID, tripID := uuid.New(), uuid.New(), uuid.New()
 	spanContext := trace.NewSpanContext(trace.SpanContextConfig{
 		TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2}, TraceFlags: trace.FlagsSampled,
 	})
-	type responder func(*testing.T, http.ResponseWriter, *http.Request)
-	reply := func(status int) responder {
-		return func(_ *testing.T, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }
-	}
-	accepted := func(t *testing.T, w http.ResponseWriter, r *http.Request) {
-		verifyCommand(t, r, requestID, tripID, driverID)
-		w.WriteHeader(http.StatusAccepted)
-	}
-	truncated := func(_ *testing.T, w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Length", "100")
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}
-	blocked := func(_ *testing.T, w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		select {
-		case <-r.Context().Done():
-		case <-time.After(2 * time.Second):
-			w.WriteHeader(http.StatusAccepted)
+	gateway := newGateway(t, time.Second, requestID, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/api/v1/push", r.URL.Path)
+		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		parent := propagation.TraceContext{}.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		assert.Equal(t, spanContext.TraceID(), trace.SpanContextFromContext(parent).TraceID())
+
+		var body pushapi.PushRequest
+		if assert.NoError(t, json.NewDecoder(r.Body).Decode(&body)) {
+			assert.Equal(t, pushapi.PushRequest{
+				RequestId: requestID.String(), RecipientId: driverID,
+				Kind: pushapi.REQUESTPOSITION, Data: &map[string]string{"trip_id": tripID.String()},
+			}, body)
 		}
-	}
-	deadline := func(t assert.TestingT, err error, _ ...any) bool {
-		var statusError *push.HTTPError
-		return assert.ErrorIs(t, err, context.DeadlineExceeded) && assert.NotErrorAs(t, err, &statusError)
-	}
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	ctx := trace.ContextWithSpanContext(t.Context(), spanContext)
+	require.NoError(t, gateway.RequestPosition(ctx, tripID, driverID))
+}
+
+func TestRequestPositionHTTPErrors(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
-		setup   responder
-		timeout time.Duration
-		wantErr assert.ErrorAssertionFunc
+		status  int
+		headers map[string]string
 	}{
-		{"push accepted", accepted, time.Second, assert.NoError},
-		{"invalid command", reply(http.StatusBadRequest), time.Second, httpError(http.StatusBadRequest)},
-		{"rate limited", reply(http.StatusTooManyRequests), time.Second, httpError(http.StatusTooManyRequests)},
-		{"unavailable", reply(http.StatusServiceUnavailable), time.Second, httpError(http.StatusServiceUnavailable)},
-		{"redirect", reply(http.StatusFound), time.Second, httpError(http.StatusFound)},
-		{"unavailable with truncated body", truncated, time.Second, httpError(http.StatusServiceUnavailable)},
-		{"request timed out", blocked, 20 * time.Millisecond, deadline},
+		{name: "invalid command", status: http.StatusBadRequest},
+		{name: "rate limited", status: http.StatusTooManyRequests},
+		{name: "unavailable", status: http.StatusServiceUnavailable},
+		{name: "redirect", status: http.StatusFound, headers: map[string]string{"Location": "/redirected"}},
+		{name: "unavailable with truncated body", status: http.StatusServiceUnavailable, headers: map[string]string{"Content-Length": "100"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { tt.setup(t, w, r) }))
-			t.Cleanup(server.Close)
+			gateway := newGateway(t, time.Second, uuid.New(), func(w http.ResponseWriter, _ *http.Request) {
+				for name, value := range tt.headers {
+					w.Header().Set(name, value)
+				}
+				w.WriteHeader(tt.status)
+			})
 
-			gateway, err := push.New(server.URL, tt.timeout, noop.NewTracerProvider(), propagation.TraceContext{}, func() uuid.UUID { return requestID })
-			require.NoError(t, err)
-			t.Cleanup(gateway.Close)
-			ctx := trace.ContextWithSpanContext(t.Context(), spanContext)
-			err = gateway.RequestPosition(ctx, tripID, driverID)
-			tt.wantErr(t, err)
+			err := gateway.RequestPosition(t.Context(), uuid.New(), uuid.New())
+			var statusErr *push.HTTPError
+			require.ErrorAs(t, err, &statusErr)
+			assert.Equal(t, tt.status, statusErr.Status)
 		})
 	}
 }
 
-func httpError(status int) assert.ErrorAssertionFunc {
-	return func(t assert.TestingT, err error, _ ...any) bool {
-		var got *push.HTTPError
-		return assert.ErrorAs(t, err, &got) && assert.Equal(t, status, got.Status)
-	}
+func TestRequestPositionTimeout(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+	gateway := newGateway(t, 50*time.Millisecond, uuid.New(), func(http.ResponseWriter, *http.Request) {
+		<-release
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := gateway.RequestPosition(ctx, uuid.New(), uuid.New())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, ctx.Err())
+	var statusErr *push.HTTPError
+	assert.NotErrorAs(t, err, &statusErr)
+}
+
+func newGateway(t *testing.T, timeout time.Duration, requestID uuid.UUID, handler http.HandlerFunc) *push.Gateway {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	gateway, err := push.New(server.URL, timeout, noop.NewTracerProvider(), propagation.TraceContext{}, func() uuid.UUID { return requestID })
+	require.NoError(t, err)
+	t.Cleanup(gateway.Close)
+	return gateway
 }
