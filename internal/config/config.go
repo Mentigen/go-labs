@@ -2,9 +2,16 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"strconv"
 	"time"
+)
+
+const (
+	ProtocolHTTP       = "http/protobuf"
+	ProtocolGRPC       = "grpc"
+	DefaultServiceName = "trip-service"
 )
 
 type HTTPTimeouts struct {
@@ -15,11 +22,22 @@ type HTTPTimeouts struct {
 }
 
 type Config struct {
-	HTTPAddr        string
-	HTTPTimeouts    HTTPTimeouts
-	LogLevel        string
-	ShutdownTimeout time.Duration
-	Database        DatabaseConfig
+	WatchDrainTimeout time.Duration
+	GRPCAddr          string
+	Broker            BrokerConfig
+	HTTPAddr          string
+	HTTPTimeouts      HTTPTimeouts
+	LogLevel          slog.Level
+	ShutdownTimeout   time.Duration
+	Database          DatabaseConfig
+	Telemetry         TelemetryConfig
+	Positions         PositionsConfig
+}
+
+type TelemetryConfig struct {
+	ServiceName string
+	Endpoint    string
+	Protocol    string
 }
 
 type DatabaseConfig struct {
@@ -52,17 +70,83 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	logLevel, err := requiredString("LOG_LEVEL")
+	logLevel, err := loadLogLevel()
+	if err != nil {
+		return Config{}, err
+	}
+
+	telemetry, err := loadTelemetry()
+	if err != nil {
+		return Config{}, err
+	}
+
+	positions, err := loadPositions()
+	if err != nil {
+		return Config{}, err
+	}
+
+	grpcAddr, err := requiredString("GRPC_ADDR")
+	if err != nil {
+		return Config{}, err
+	}
+
+	drainTimeout, err := optionalDuration("WATCH_DRAIN_TIMEOUT", 250*time.Millisecond)
+	if err != nil {
+		return Config{}, err
+	}
+
+	broker, err := loadBroker()
 	if err != nil {
 		return Config{}, err
 	}
 
 	return Config{
-		HTTPAddr:        httpAddr,
-		HTTPTimeouts:    httpTimeouts,
-		LogLevel:        logLevel,
-		ShutdownTimeout: shutdownTimeout,
-		Database:        database,
+		GRPCAddr:          grpcAddr,
+		Broker:            broker,
+		WatchDrainTimeout: drainTimeout,
+		HTTPAddr:          httpAddr,
+		HTTPTimeouts:      httpTimeouts,
+		LogLevel:          logLevel,
+		ShutdownTimeout:   shutdownTimeout,
+		Database:          database,
+		Telemetry:         telemetry,
+		Positions:         positions,
+	}, nil
+}
+
+func loadLogLevel() (slog.Level, error) {
+	value, err := requiredString("LOG_LEVEL")
+	if err != nil {
+		return 0, err
+	}
+
+	var level slog.Level
+
+	if err := level.UnmarshalText([]byte(value)); err != nil {
+		return 0, fmt.Errorf("environment variable LOG_LEVEL: invalid level %q: %w", value, err)
+	}
+
+	return level, nil
+}
+
+func loadTelemetry() (TelemetryConfig, error) {
+	endpoint, err := requiredString("OTEL_EXPORTER_OTLP_ENDPOINT")
+	if err != nil {
+		return TelemetryConfig{}, err
+	}
+
+	protocol := optionalString("OTEL_EXPORTER_OTLP_PROTOCOL", ProtocolHTTP)
+	if protocol != ProtocolHTTP && protocol != ProtocolGRPC {
+		return TelemetryConfig{}, fmt.Errorf(
+			"environment variable OTEL_EXPORTER_OTLP_PROTOCOL must be %q or %q, got %q",
+			ProtocolHTTP, ProtocolGRPC, protocol,
+		)
+	}
+
+	return TelemetryConfig{
+		ServiceName: optionalString("OTEL_SERVICE_NAME", DefaultServiceName),
+		Endpoint:    endpoint,
+		Protocol:    protocol,
 	}, nil
 }
 
@@ -144,6 +228,14 @@ func loadDatabase() (DatabaseConfig, error) {
 		ConnectTimeout:  connectTimeout,
 		QueryTimeout:    queryTimeout,
 	}, nil
+}
+
+func optionalString(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+
+	return fallback
 }
 
 func requiredString(name string) (string, error) {
