@@ -99,6 +99,21 @@ func (mr *MocktripRepositoryMockRecorder) AddCreatedHistory(ctx, tripID any) *go
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddCreatedHistory", reflect.TypeOf((*MocktripRepository)(nil).AddCreatedHistory), ctx, tripID)
 }
 
+// ClaimCommand mocks base method.
+func (m *MocktripRepository) ClaimCommand(arg0 context.Context, arg1, arg2 uuid.UUID) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ClaimCommand", arg0, arg1, arg2)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ClaimCommand indicates an expected call of ClaimCommand.
+func (mr *MocktripRepositoryMockRecorder) ClaimCommand(arg0, arg1, arg2 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimCommand", reflect.TypeOf((*MocktripRepository)(nil).ClaimCommand), arg0, arg1, arg2)
+}
+
 // ClaimIdempotencyKey mocks base method.
 func (m *MocktripRepository) ClaimIdempotencyKey(ctx context.Context, key uuid.UUID, requestHash string, tripID uuid.UUID, ttl time.Duration) (bool, error) {
 	m.ctrl.T.Helper()

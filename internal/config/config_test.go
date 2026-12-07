@@ -23,7 +23,13 @@ func setValidEnvironment(t *testing.T) {
 	t.Helper()
 
 	for name, value := range map[string]string{
-		envPushURL:                   "http://localhost:8090",
+		envPushURL:                   "",
+		envPushTransport:             "",
+		"WATCH_DRAIN_TIMEOUT":        "",
+		"BROKER_REQUEST_TIMEOUT":     "",
+		"GRPC_ADDR":                  ":9091",
+		"PUSH_GRPC_ADDR":             "localhost:9095",
+		"BROKER_BROKERS":             "localhost:19092",
 		envCheckInterval:             "",
 		envStaleAfter:                "",
 		envPositionWorkers:           "",

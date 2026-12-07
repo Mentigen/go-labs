@@ -37,8 +37,13 @@ linters:
     - unparam
     - unused
     - whitespace
+    - wsl_v5
 
   settings:
+    wsl_v5:
+      default: none
+      enable: [err, after-block]
+
     # Слои: домен ничего не знает про инфраструктуру, usecase не знает про транспорт.
     # Так правило перестаёт быть договорённостью и становится частью сборки.
     depguard:
@@ -128,6 +133,9 @@ linters:
 
   exclusions:
     generated: lax
+    rules:
+      - linters: [wsl_v5]
+        path-except: '^(cmd/trip-service/|internal/(config/|container/|grpc/|consumer/|infra/kafka/|usecase/position/watch/|gateway/push/grpc|usecase/trip/(create/(command|contract|usecase\.go)|finish/(contract|publication))|repository/trip/command))'
     presets:
       - comments
       - common-false-positives

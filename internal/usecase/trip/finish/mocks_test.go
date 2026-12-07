@@ -18,6 +18,44 @@ import (
 	gomock "go.uber.org/mock/gomock"
 )
 
+// MockcompletionPublisher is a mock of completionPublisher interface.
+type MockcompletionPublisher struct {
+	ctrl     *gomock.Controller
+	recorder *MockcompletionPublisherMockRecorder
+	isgomock struct{}
+}
+
+// MockcompletionPublisherMockRecorder is the mock recorder for MockcompletionPublisher.
+type MockcompletionPublisherMockRecorder struct {
+	mock *MockcompletionPublisher
+}
+
+// NewMockcompletionPublisher creates a new mock instance.
+func NewMockcompletionPublisher(ctrl *gomock.Controller) *MockcompletionPublisher {
+	mock := &MockcompletionPublisher{ctrl: ctrl}
+	mock.recorder = &MockcompletionPublisherMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockcompletionPublisher) EXPECT() *MockcompletionPublisherMockRecorder {
+	return m.recorder
+}
+
+// PublishCompleted mocks base method.
+func (m *MockcompletionPublisher) PublishCompleted(arg0 context.Context, arg1 trip.Trip) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PublishCompleted", arg0, arg1)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// PublishCompleted indicates an expected call of PublishCompleted.
+func (mr *MockcompletionPublisherMockRecorder) PublishCompleted(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishCompleted", reflect.TypeOf((*MockcompletionPublisher)(nil).PublishCompleted), arg0, arg1)
+}
+
 // Mocklogger is a mock of logger interface.
 type Mocklogger struct {
 	ctrl     *gomock.Controller

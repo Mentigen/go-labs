@@ -11,20 +11,26 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
 
 	"github.com/Mentigen/go-labs/internal/config"
-	"github.com/Mentigen/go-labs/internal/gateway/push"
+	"github.com/Mentigen/go-labs/internal/domain/trip"
+	tripgrpc "github.com/Mentigen/go-labs/internal/grpc"
 	httpserver "github.com/Mentigen/go-labs/internal/http"
 	"github.com/Mentigen/go-labs/internal/http/health"
 	"github.com/Mentigen/go-labs/internal/http/position"
 	createhandler "github.com/Mentigen/go-labs/internal/http/trip/create"
 	finishhandler "github.com/Mentigen/go-labs/internal/http/trip/finish"
 	gethandler "github.com/Mentigen/go-labs/internal/http/trip/get"
+	"github.com/Mentigen/go-labs/internal/infra/kafka"
 	"github.com/Mentigen/go-labs/internal/infra/postgres"
 	"github.com/Mentigen/go-labs/internal/infra/postgres/transaction"
 	"github.com/Mentigen/go-labs/internal/infra/telemetry"
 	"github.com/Mentigen/go-labs/internal/infra/triphash"
 	triprepository "github.com/Mentigen/go-labs/internal/repository/trip"
+	"github.com/Mentigen/go-labs/internal/usecase/position/list"
+	"github.com/Mentigen/go-labs/internal/usecase/position/save"
+	"github.com/Mentigen/go-labs/internal/usecase/position/watch"
 	createusecase "github.com/Mentigen/go-labs/internal/usecase/trip/create"
 	finishusecase "github.com/Mentigen/go-labs/internal/usecase/trip/finish"
 	getusecase "github.com/Mentigen/go-labs/internal/usecase/trip/get"
@@ -40,7 +46,11 @@ type Container struct {
 	pool      *pgxpool.Pool
 	telemetry *telemetry.Telemetry
 	positions *positions.Pool
-	push      *push.Gateway
+	push      pushGateway
+	GRPC      *grpc.Server
+	watch     *watch.Service
+	broker    *kafka.Broker
+	stopPoll  context.CancelFunc
 }
 
 func New(ctx context.Context, cfg config.Config) (*Container, error) {
@@ -59,47 +69,69 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 
 	repository := triprepository.New(pool, cfg.Database.QueryTimeout)
 	txManager := transaction.NewManager(pool, otel.TracerProvider.Tracer(transactionTracerName), cfg.Database.QueryTimeout)
-	worker, gateway, handler, err := newPositions(cfg.Positions, logger, repository, txManager, otel)
+	worker, gateway, saver, err := newPositions(cfg.Positions, logger, repository, txManager, otel)
 	if err != nil {
-		_ = otel.Shutdown(ctx)
 		pool.Close()
+		_ = otel.Shutdown(ctx)
 		return nil, err
 	}
-	server, err := newServer(cfg, logger, pool, repository, txManager, otel, handler)
-	if err != nil {
+
+	c := &Container{Logger: logger, pool: pool, positions: worker, push: gateway, telemetry: otel}
+	if err := c.servers(ctx, cfg, repository, txManager, saver); err != nil {
+		if c.broker != nil {
+			_ = c.broker.Stop(ctx)
+		}
+
 		gateway.Close()
-		_ = otel.Shutdown(ctx)
 		pool.Close()
-
+		_ = otel.Shutdown(ctx)
 		return nil, err
 	}
 
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	c.stopPoll = stopPoll
+	c.broker.Start(pollCtx)
 	worker.Start(context.WithoutCancel(ctx))
-	return &Container{Logger: logger, Server: server, pool: pool, telemetry: otel, positions: worker, push: gateway}, nil
+	return c, nil
 }
 
 func (c *Container) Shutdown(ctx context.Context) error {
+	c.stopPoll()
+	c.watch.Close()
+	grpcDone := make(chan struct{})
+	go func() {
+		c.GRPC.GracefulStop()
+		close(grpcDone)
+	}()
+	forced := context.AfterFunc(ctx, c.GRPC.Stop)
+	defer forced()
 	if err := c.Server.Shutdown(ctx); err != nil {
-		c.positions.Abort()
 		_ = c.Server.Close()
-		c.push.Close()
-		return fmt.Errorf("wait for in-flight requests: %w", err)
+		c.positions.Abort()
+		return fmt.Errorf("drain HTTP requests: %w", err)
 	}
+
+	select {
+	case <-grpcDone:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
 	if err := c.positions.Stop(ctx); err != nil {
-		c.push.Close()
-		return fmt.Errorf("drain position workers: %w", err)
+		return err
 	}
+
 	c.push.Close()
+	if err := c.broker.Stop(ctx); err != nil {
+		return err
+	}
 
 	c.flushTelemetry(ctx)
-
 	closed := make(chan struct{})
-
 	go func() {
 		c.pool.Close()
 		close(closed)
 	}()
-
 	select {
 	case <-closed:
 		return nil
@@ -141,6 +173,7 @@ func newPool(ctx context.Context, cfg config.DatabaseConfig, otel *telemetry.Tel
 	if err != nil {
 		return nil, fmt.Errorf("connect to database: %w", err)
 	}
+
 	if err := pool.Ping(connectContext); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("ping database: %w", err)
@@ -149,23 +182,22 @@ func newPool(ctx context.Context, cfg config.DatabaseConfig, otel *telemetry.Tel
 	return pool, nil
 }
 
-func newServer(
-	cfg config.Config,
-	logger *slog.Logger,
-	pool *pgxpool.Pool,
-	repository *triprepository.Repository,
-	txManager *transaction.Manager,
-	otel *telemetry.Telemetry,
-	positionHandler *position.Handler,
-) (*http.Server, error) {
+type savePosition func(context.Context, uuid.UUID, trip.PositionInput) (trip.Position, error)
+
+func (s savePosition) Execute(ctx context.Context, id uuid.UUID, input trip.PositionInput) (trip.Position, error) {
+	return s(ctx, id, input)
+}
+
+func (c *Container) servers(ctx context.Context, cfg config.Config, repository *triprepository.Repository, txManager *transaction.Manager, saver *save.Usecase) error {
+	logger, otel := c.Logger, c.telemetry
 	tripMetrics, err := telemetry.NewTripMetrics(otel.MeterProvider)
 	if err != nil {
-		return nil, fmt.Errorf("create trip metrics: %w", err)
+		return fmt.Errorf("create trip metrics: %w", err)
 	}
 
 	err = telemetry.RegisterActiveTrips(otel.MeterProvider, repository.CountActive, cfg.Database.QueryTimeout, otel.ReportError)
 	if err != nil {
-		return nil, fmt.Errorf("register active trips gauge: %w", err)
+		return fmt.Errorf("register active trips gauge: %w", err)
 	}
 
 	now := time.Now
@@ -174,13 +206,29 @@ func newServer(
 	getUsecase := getusecase.New(repository)
 	finishUsecase := finishusecase.New(repository, txManager, tripMetrics, logger, now)
 
+	lister := list.New(repository)
+	c.watch = watch.New(cfg.WatchDrainTimeout, getUsecase.Execute, saver.Execute, finishUsecase.Execute)
+	broker, err := kafka.New(ctx, kafka.Config(cfg.Broker), createUsecase, logger,
+		otel.TracerProvider, otel.MeterProvider, otel.Propagator)
+	if err != nil {
+		return fmt.Errorf("configure broker: %w", err)
+	}
+
+	c.broker = broker
+	savePoint := savePosition(c.watch.Save)
+	finish := finishusecase.WithPublication(c.watch.Finish, broker)
+	c.GRPC, err = tripgrpc.New(createUsecase, getUsecase, finish, savePoint, lister, c.watch, logger, otel)
+	if err != nil {
+		return err
+	}
+
 	router, err := httpserver.NewRouter(httpserver.Options{
 		Handlers: httpserver.Handlers{
 			Create:    createhandler.New(createUsecase, logger),
 			Get:       gethandler.New(getUsecase, logger),
-			Finish:    finishhandler.New(finishUsecase, logger),
-			Health:    health.New(pool, cfg.Database.QueryTimeout),
-			Positions: positionHandler,
+			Finish:    finishhandler.New(finish, logger),
+			Health:    health.New(c.pool, cfg.Database.QueryTimeout),
+			Positions: position.New(savePoint, lister, logger),
 		},
 		Logger:         logger,
 		TracerProvider: otel.TracerProvider,
@@ -188,8 +236,9 @@ func newServer(
 		Propagator:     otel.Propagator,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("build router: %w", err)
+		return fmt.Errorf("build router: %w", err)
 	}
 
-	return httpserver.NewServer(cfg.HTTPAddr, router, cfg.HTTPTimeouts), nil
+	c.Server = httpserver.NewServer(cfg.HTTPAddr, router, cfg.HTTPTimeouts)
+	return nil
 }

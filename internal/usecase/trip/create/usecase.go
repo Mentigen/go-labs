@@ -47,13 +47,7 @@ func New(
 }
 
 func (u *Usecase) Execute(ctx context.Context, input model.CreateTripInput) (model.CreateTripResult, error) {
-	params := tripdomain.NewParams{
-		UserID:     input.UserID,
-		DriverID:   input.DriverID,
-		StartPoint: input.StartPoint,
-		EndPoint:   input.EndPoint,
-		Price:      input.Price,
-	}
+	params := tripParams(input)
 
 	trip, err := tripdomain.New(u.newID(), u.now().UTC(), params)
 	if err != nil {
@@ -173,4 +167,14 @@ func (u *Usecase) insert(ctx context.Context, trip tripdomain.Trip) error {
 func (u *Usecase) created(ctx context.Context, trip tripdomain.Trip) {
 	u.metrics.TripCreated(ctx)
 	u.logger.InfoContext(ctx, "trip created", "trip_id", trip.ID.String())
+}
+
+func tripParams(input model.CreateTripInput) tripdomain.NewParams {
+	return tripdomain.NewParams{
+		UserID:     input.UserID,
+		DriverID:   input.DriverID,
+		StartPoint: input.StartPoint,
+		EndPoint:   input.EndPoint,
+		Price:      input.Price,
+	}
 }

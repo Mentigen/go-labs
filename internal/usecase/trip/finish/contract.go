@@ -11,6 +11,10 @@ import (
 //go:generate go tool mockgen -source ${GOFILE} -destination mocks_test.go -package ${GOPACKAGE}_test
 
 type (
+	completionPublisher interface {
+		PublishCompleted(context.Context, tripdomain.Trip) error
+	}
+
 	logger interface {
 		InfoContext(ctx context.Context, msg string, args ...any)
 	}
