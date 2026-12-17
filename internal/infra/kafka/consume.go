@@ -95,12 +95,12 @@ func (b *Broker) process(ctx context.Context, r *kgo.Record) error {
 		}
 
 		span.RecordError(err)
-		b.logger.ErrorContext(ctx, "command routed to DLQ", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "error", err)
-		if err := b.publish(ctx, b.deadLetter(r, err), false); err != nil {
+		if publishErr := b.publish(ctx, b.deadLetter(r, err), false); publishErr != nil {
 			span.SetStatus(codes.Error, "DLQ publish failed")
-			return err
+			return fmt.Errorf("command failed (%v): %w", err, publishErr)
 		}
 
+		b.logger.ErrorContext(ctx, "command routed to DLQ", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "error", err)
 		result = "dlq"
 	case !created:
 		result = "duplicate"

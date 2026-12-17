@@ -1,6 +1,7 @@
 package kafka
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -112,16 +113,24 @@ func TestInvalidCommandAcknowledgement(t *testing.T) {
 
 	t.Run("failed DLQ write leaves offset uncommitted", func(t *testing.T) {
 		broker, client, _ := testBroker(t)
+		var logs bytes.Buffer
+		broker.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
 		unavailable := errors.New("DLQ unavailable")
 		client.EXPECT().ProduceSync(gomock.Any(), gomock.Any()).Return(kgo.ProduceResults{{Err: unavailable}})
 
 		err := broker.process(t.Context(), record)
 
 		require.ErrorIs(t, err, unavailable)
+		require.ErrorContains(t, err, "decode command")
+		require.NotContains(t, logs.String(), "command routed to DLQ")
 	})
 
 	t.Run("DLQ acknowledgement allows commit", func(t *testing.T) {
 		broker, client, _ := testBroker(t)
+		var logs bytes.Buffer
+		broker.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
 		var letter *kgo.Record
 		gomock.InOrder(
 			client.EXPECT().ProduceSync(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, records ...*kgo.Record) kgo.ProduceResults {
@@ -134,6 +143,7 @@ func TestInvalidCommandAcknowledgement(t *testing.T) {
 		err := broker.process(t.Context(), record)
 
 		require.NoError(t, err)
+		require.Contains(t, logs.String(), "command routed to DLQ")
 		require.NotNil(t, letter)
 		require.Equal(t, "dlq", letter.Topic)
 		require.Equal(t, record.Key, letter.Key)
