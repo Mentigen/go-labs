@@ -55,6 +55,10 @@ func Handle(ctx context.Context, value []byte, creator Creator) (bool, error) {
 		return false, trip.NewValidationError("issued_at", "required")
 	}
 
+	if _, offset := cmd.IssuedAt.Zone(); offset != 0 {
+		return false, trip.NewValidationError("issued_at", "must be UTC")
+	}
+
 	if cmd.Price == nil {
 		return false, trip.NewValidationError("price", "required")
 	}

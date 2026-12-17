@@ -87,6 +87,8 @@ func TestRejectInvalidCommandBeforeUsecase(t *testing.T) {
 		{"missing start latitude", strings.Replace(zeroFareCommand, `"latitude":0,`, "", 1), "start_point"},
 		{"nil command ID", strings.Replace(zeroFareCommand, "3a7c1e55-2f90-4b6d-9a11-6d4e0f2b8c73", uuid.Nil.String(), 1), "command_id"},
 		{"invalid timestamp", strings.Replace(zeroFareCommand, "12:00:00Z", "bad", 1), decodeError},
+		{"positive UTC offset", strings.Replace(zeroFareCommand, "12:00:00Z", "15:00:00+03:00", 1), "issued_at"},
+		{"negative UTC offset", strings.Replace(zeroFareCommand, "12:00:00Z", "07:00:00-05:00", 1), "issued_at"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
