@@ -18,6 +18,7 @@ type (
 	}
 
 	tripRepository interface {
+		ClaimCommand(context.Context, uuid.UUID, uuid.UUID) (bool, error)
 		Save(ctx context.Context, trip tripdomain.Trip) error
 		AddCreatedHistory(ctx context.Context, tripID uuid.UUID) error
 		GetByID(ctx context.Context, tripID uuid.UUID) (tripdomain.Trip, error)

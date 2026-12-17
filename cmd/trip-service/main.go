@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+
+	"google.golang.org/grpc"
 
 	"github.com/Mentigen/go-labs/internal/config"
 	"github.com/Mentigen/go-labs/internal/container"
@@ -38,7 +41,18 @@ func run() int {
 
 	logger := app.Logger
 
-	serverErrors := make(chan error, 1)
+	serverErrors := make(chan error, 2)
+	go func() {
+		var lc net.ListenConfig
+		listener, err := lc.Listen(signalContext, "tcp", cfg.GRPCAddr)
+		if err != nil {
+			serverErrors <- err
+			return
+		}
+
+		logger.Info("gRPC server starting", "addr", cfg.GRPCAddr)
+		serverErrors <- app.GRPC.Serve(listener)
+	}()
 
 	go func() {
 		logger.Info("trip-service starting", slog.String("addr", cfg.HTTPAddr))
@@ -49,8 +63,8 @@ func run() int {
 
 	select {
 	case err := <-serverErrors:
-		if !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("http server stopped", slog.String("error", err.Error()))
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, grpc.ErrServerStopped) {
+			logger.Error("server stopped", slog.String("error", err.Error()))
 			exitCode = 1
 		}
 
