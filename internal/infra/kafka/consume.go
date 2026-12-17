@@ -106,6 +106,8 @@ func (b *Broker) process(ctx context.Context, r *kgo.Record) error {
 		result = "duplicate"
 	}
 
+	b.metrics.consumed.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
+
 	commitCtx, cancel := context.WithTimeout(ctx, b.cfg.Timeout)
 	defer cancel()
 	if err := b.records.CommitRecords(commitCtx, r); err != nil {
@@ -114,7 +116,6 @@ func (b *Broker) process(ctx context.Context, r *kgo.Record) error {
 		return fmt.Errorf("commit offset: %w", err)
 	}
 
-	b.metrics.consumed.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
 	return nil
 }
 

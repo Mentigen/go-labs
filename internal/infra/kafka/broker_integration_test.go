@@ -101,7 +101,8 @@ func TestConsumerReplaysCommandAfterLostOffsetCommit(t *testing.T) {
 	admin := kadm.NewClient(f.dlq)
 	committed := committedOffset(t, ctx, admin, f.cfg, 0)
 	require.Equal(t, replay.Offset, committed)
-	lag, _ := consumerObservations(t, ctx, f.metrics)
+	lag, beforeReplay := consumerObservations(t, ctx, f.metrics)
+	require.EqualValues(t, 2, beforeReplay["ok"])
 	require.EqualValues(t, 1, lag)
 	requireOneTripForCommand(t, ctx, f.pool, replayDriver, commandID)
 
@@ -112,7 +113,7 @@ func TestConsumerReplaysCommandAfterLostOffsetCommit(t *testing.T) {
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		lag, results := consumerObservations(c, ctx, f.metrics)
 		require.Zero(c, lag)
-		require.Equal(c, map[string]int64{"ok": 1, "duplicate": 1, "dlq": 1}, results)
+		require.Equal(c, map[string]int64{"ok": 2, "duplicate": 1, "dlq": 1}, results)
 	}, 18*time.Second, 100*time.Millisecond)
 	requireOneTripForCommand(t, ctx, f.pool, replayDriver, commandID)
 
