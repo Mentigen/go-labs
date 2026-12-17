@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -41,6 +42,7 @@ type Broker struct {
 	metrics    instruments
 	records    recordClient
 
+	interruptPoll       atomic.Pointer[context.CancelFunc]
 	pollCtx             context.Context
 	stopPolling         context.CancelFunc
 	workCtx             context.Context
@@ -61,13 +63,25 @@ func New(
 ) (*Broker, error) {
 	base := context.WithoutCancel(ctx)
 	clientCtx, cancelClient := context.WithCancel(base)
+	b := &Broker{
+		cfg:          cfg,
+		creator:      creator,
+		logger:       logger,
+		tracer:       tracer.Tracer("tripgo.kafka"),
+		propagator:   propagator,
+		cancelClient: cancelClient,
+		drained:      make(chan struct{}),
+		closed:       make(chan struct{}),
+	}
 	client, err := kgo.NewClient(
 		kgo.WithContext(clientCtx),
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.ConsumerGroup(cfg.Group),
 		kgo.ConsumeTopics(cfg.CommandsTopic),
 		kgo.DisableAutoCommit(),
+		kgo.FetchMaxWait(250*time.Millisecond),
 		kgo.BlockRebalanceOnPoll(),
+		kgo.OnPartitionsCallbackBlocked(b.requestRebalance),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.AllowIdempotentProduceCancellation(),
 	)
@@ -83,25 +97,12 @@ func New(
 		return nil, err
 	}
 
-	poll, stop := context.WithCancel(base)
-	work, abort := context.WithCancel(base)
-	return &Broker{
-		cfg:          cfg,
-		client:       client,
-		creator:      creator,
-		logger:       logger,
-		tracer:       tracer.Tracer("tripgo.kafka"),
-		propagator:   propagator,
-		metrics:      metrics,
-		records:      client,
-		pollCtx:      poll,
-		stopPolling:  stop,
-		workCtx:      work,
-		cancelWork:   abort,
-		cancelClient: cancelClient,
-		drained:      make(chan struct{}),
-		closed:       make(chan struct{}),
-	}, nil
+	b.client = client
+	b.records = client
+	b.metrics = metrics
+	b.pollCtx, b.stopPolling = context.WithCancel(base)
+	b.workCtx, b.cancelWork = context.WithCancel(base)
+	return b, nil
 }
 
 func (b *Broker) Start(ctx context.Context) {

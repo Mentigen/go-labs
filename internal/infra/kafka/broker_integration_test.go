@@ -324,6 +324,7 @@ func TestPartitionReplayAndDrain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cfg, control := testTopics(t, ctx, 2)
+	cfg.Timeout = 10 * time.Second
 	writer, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
 	require.NoError(t, err)
 	defer writer.Close()
@@ -397,9 +398,18 @@ func TestPartitionReplayAndDrain(t *testing.T) {
 	}
 
 	admin := kadm.NewClient(control)
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		require.EqualValues(c, 1, committedOffset(c, ctx, admin, cfg, 1))
-	}, cfg.Timeout, 20*time.Millisecond)
+	waitForOffset := func(want int64) {
+		t.Helper()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			require.Equal(c, want, committedOffset(c, ctx, admin, cfg, 1))
+		}, 4*time.Second, 50*time.Millisecond)
+	}
+	waitForOffset(1)
+
+	next := &kgo.Record{Topic: cfg.CommandsTopic, Partition: 1, Value: []byte("next batch")}
+	require.NoError(t, writer.ProduceSync(ctx, next).FirstErr())
+	waitForOffset(2)
+
 	require.Contains(t, dbError.Load(), "SQLSTATE 25006")
 	require.LessOrEqual(t, committedOffset(t, ctx, admin, cfg, 0), first.Offset)
 	stop()

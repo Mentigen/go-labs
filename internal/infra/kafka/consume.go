@@ -24,46 +24,69 @@ const (
 	maxPartitionWorkers = 4
 )
 
+func (b *Broker) requestRebalance(context.Context, *kgo.Client) {
+	if cancel := b.interruptPoll.Load(); cancel != nil {
+		(*cancel)()
+	}
+}
+
 func (b *Broker) consume() {
 	for b.pollCtx.Err() == nil {
-		fetches := b.client.PollRecords(b.pollCtx, maxPollRecords)
-		if b.pollCtx.Err() == nil {
-			for _, err := range fetches.Errors() {
-				b.logger.WarnContext(b.pollCtx, "fetch commands", "partition", err.Partition, "error", err.Err)
-			}
-		}
-
-		b.batch(fetches)
+		ctx, cancel := context.WithCancel(b.pollCtx)
+		b.interruptPoll.Store(&cancel)
+		b.poll(ctx)
+		cancel()
 		b.client.AllowRebalance()
 	}
 }
 
-func (b *Broker) batch(fetches kgo.Fetches) {
-	var wg sync.WaitGroup
-	slots := make(chan struct{}, maxPartitionWorkers)
-	failed := make(chan *kgo.Record, maxPollRecords)
+func (b *Broker) poll(ctx context.Context) {
+	jobs := make(chan kgo.FetchTopicPartition)
+	workers := startWorkers(jobs, b.processPartition)
+	for ctx.Err() == nil {
+		fetches := b.client.PollRecords(ctx, maxPollRecords)
+		if ctx.Err() == nil {
+			for _, err := range fetches.Errors() {
+				b.logger.WarnContext(ctx, "fetch commands", "partition", err.Partition, "error", err.Err)
+			}
+		}
+
+		b.dispatch(fetches, jobs)
+	}
+
+	close(jobs)
+	workers.Wait()
+}
+
+func startWorkers(jobs <-chan kgo.FetchTopicPartition, process func(kgo.FetchTopicPartition)) *sync.WaitGroup {
+	var workers sync.WaitGroup
+	for range maxPartitionWorkers {
+		workers.Go(func() {
+			for p := range jobs {
+				process(p)
+			}
+		})
+	}
+
+	return &workers
+}
+
+func (b *Broker) dispatch(fetches kgo.Fetches, jobs chan<- kgo.FetchTopicPartition) {
 	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
 		if len(p.Records) == 0 {
 			return
 		}
 
-		slots <- struct{}{}
-		wg.Go(func() {
-			defer func() { <-slots }()
-			if r := b.partition(b.pollCtx, b.workCtx, p.Records); r != nil {
-				failed <- r
-			}
-		})
+		b.client.PauseFetchPartitions(map[string][]int32{p.Topic: {p.Partition}})
+		jobs <- p
 	})
-	wg.Wait()
-	close(failed)
-	offsets := make(map[int32]kgo.EpochOffset)
-	for r := range failed {
-		offsets[r.Partition] = kgo.EpochOffset{Epoch: r.LeaderEpoch, Offset: r.Offset}
-	}
+}
 
-	if len(offsets) > 0 {
-		b.client.SetOffsets(map[string]map[int32]kgo.EpochOffset{b.cfg.CommandsTopic: offsets})
+func (b *Broker) processPartition(p kgo.FetchTopicPartition) {
+	defer b.client.ResumeFetchPartitions(map[string][]int32{p.Topic: {p.Partition}})
+	if r := b.partition(b.pollCtx, b.workCtx, p.Records); r != nil {
+		offset := kgo.EpochOffset{Epoch: r.LeaderEpoch, Offset: r.Offset}
+		b.client.SetOffsets(map[string]map[int32]kgo.EpochOffset{r.Topic: {r.Partition: offset}})
 	}
 }
 

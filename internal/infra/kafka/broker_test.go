@@ -172,31 +172,29 @@ func TestFailedCommitStopsPartitionAtUnacknowledgedRecord(t *testing.T) {
 	require.Same(t, first, resumeAt)
 }
 
-func TestBatchProcessesPartitionsConcurrentlyWithinWorkerLimit(t *testing.T) {
-	const partitions = maxPartitionWorkers + 1
-	topic := kgo.FetchTopic{Topic: testCommands}
-	for i := range int32(partitions) {
-		record := &kgo.Record{Topic: testCommands, Partition: i}
-		topic.Partitions = append(topic.Partitions, kgo.FetchPartition{Partition: i, Records: []*kgo.Record{record}})
-	}
-
+func TestPartitionWorkerLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		b, client, _ := testBroker(t)
-		entered := make(chan struct{}, partitions)
+		const partitions = maxPartitionWorkers + 1
+		jobs := make(chan kgo.FetchTopicPartition, partitions)
+		for i := range int32(partitions) {
+			jobs <- kgo.FetchTopicPartition{FetchPartition: kgo.FetchPartition{Partition: i}}
+		}
+
+		close(jobs)
+
+		entered := make(chan int32, partitions)
 		release := make(chan struct{})
-		client.EXPECT().ProduceSync(gomock.Any(), gomock.Any()).Return(kgo.ProduceResults{{}}).Times(partitions)
-		client.EXPECT().CommitRecords(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, ...*kgo.Record) error {
-			entered <- struct{}{}
+		workers := startWorkers(jobs, func(p kgo.FetchTopicPartition) {
+			entered <- p.Partition
 			<-release
-			return nil
-		}).Times(partitions)
-		go b.batch(kgo.Fetches{{Topics: []kgo.FetchTopic{topic}}})
+		})
+
 		synctest.Wait()
 		pending := len(entered)
 		close(release)
-		synctest.Wait()
-		require.Greater(t, pending, 1)
-		require.LessOrEqual(t, pending, maxPartitionWorkers)
+		workers.Wait()
+
+		require.Equal(t, maxPartitionWorkers, pending)
 		require.Len(t, entered, partitions)
 	})
 }
