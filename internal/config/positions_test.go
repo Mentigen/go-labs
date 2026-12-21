@@ -16,6 +16,7 @@ const (
 	envPositionWorkers = "POSITION_WORKERS"
 	envQueueSize       = "POSITION_QUEUE_SIZE"
 	envBatchSize       = "POSITION_SCAN_BATCH_SIZE"
+	envPushTransport   = "PUSH_TRANSPORT"
 	envPushTimeout     = "PUSH_REQUEST_TIMEOUT"
 	envPushURL         = "PUSH_HTTP_URL"
 )
@@ -27,18 +28,18 @@ func TestLoadPositionSettings(t *testing.T) {
 		want config.PositionsConfig
 	}{
 		{
-			name: "defaults",
+			name: "gRPC by default",
 			want: config.PositionsConfig{
 				CheckInterval: 30 * time.Second, StaleAfter: time.Minute, Workers: 4,
-				QueueSize: 100, BatchSize: 100, PushURL: "http://localhost:8090", RequestTimeout: time.Second,
+				QueueSize: 100, BatchSize: 100, PushGRPCAddr: "localhost:9095", RequestTimeout: time.Second,
 			},
 		},
 		{
-			name: "read configured values",
+			name: "HTTP push and custom pool settings",
 			env: map[string]string{
 				envCheckInterval: "10s", envStaleAfter: "90s",
 				envPositionWorkers: "2", envQueueSize: "20", envBatchSize: "50",
-				envPushURL: "https://push.example", envPushTimeout: "3s",
+				envPushTransport: "http", envPushURL: "https://push.example", envPushTimeout: "3s",
 			},
 			want: config.PositionsConfig{
 				CheckInterval: 10 * time.Second, StaleAfter: 90 * time.Second, Workers: 2,
@@ -68,6 +69,8 @@ func TestInvalidPositionSettings(t *testing.T) {
 		{envPositionWorkers, "0"},
 		{envQueueSize, "-1"},
 		{envBatchSize, "1.5"},
+		{"PUSH_GRPC_ADDR", ""},
+		{envPushTransport, "unknown"},
 		{envPushURL, ""},
 		{envPushURL, "ftp://localhost"},
 		{envPushURL, "http://"},
@@ -78,6 +81,10 @@ func TestInvalidPositionSettings(t *testing.T) {
 	} {
 		t.Run(tt.name+"="+tt.value, func(t *testing.T) {
 			setValidEnvironment(t)
+			if tt.name == envPushURL {
+				t.Setenv(envPushTransport, "http")
+			}
+
 			t.Setenv(tt.name, tt.value)
 			_, err := config.Load()
 			require.ErrorContains(t, err, tt.name)

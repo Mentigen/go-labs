@@ -6,6 +6,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/Mentigen/go-labs/internal/infra/retry"
 )
 
 const (
@@ -22,13 +24,19 @@ type HTTPTimeouts struct {
 }
 
 type Config struct {
-	HTTPAddr        string
-	HTTPTimeouts    HTTPTimeouts
-	LogLevel        slog.Level
-	ShutdownTimeout time.Duration
-	Database        DatabaseConfig
-	Telemetry       TelemetryConfig
-	Positions       PositionsConfig
+	Retry             retry.Config
+	Push              PushLimits
+	Outbox            OutboxConfig
+	WatchDrainTimeout time.Duration
+	GRPCAddr          string
+	Broker            BrokerConfig
+	HTTPAddr          string
+	HTTPTimeouts      HTTPTimeouts
+	LogLevel          slog.Level
+	ShutdownTimeout   time.Duration
+	Database          DatabaseConfig
+	Telemetry         TelemetryConfig
+	Positions         PositionsConfig
 }
 
 type TelemetryConfig struct {
@@ -82,15 +90,38 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	return Config{
-		HTTPAddr:        httpAddr,
-		HTTPTimeouts:    httpTimeouts,
-		LogLevel:        logLevel,
-		ShutdownTimeout: shutdownTimeout,
-		Database:        database,
-		Telemetry:       telemetry,
-		Positions:       positions,
-	}, nil
+	grpcAddr, err := requiredString("GRPC_ADDR")
+	if err != nil {
+		return Config{}, err
+	}
+
+	drainTimeout, err := optionalDuration("WATCH_DRAIN_TIMEOUT", 250*time.Millisecond)
+	if err != nil {
+		return Config{}, err
+	}
+
+	broker, err := loadBroker()
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg := Config{
+		GRPCAddr:          grpcAddr,
+		Broker:            broker,
+		WatchDrainTimeout: drainTimeout,
+		HTTPAddr:          httpAddr,
+		HTTPTimeouts:      httpTimeouts,
+		LogLevel:          logLevel,
+		ShutdownTimeout:   shutdownTimeout,
+		Database:          database,
+		Telemetry:         telemetry,
+		Positions:         positions,
+	}
+	if err := cfg.loadResilience(); err != nil {
+		return Config{}, err
+	}
+
+	return cfg, nil
 }
 
 func loadLogLevel() (slog.Level, error) {
