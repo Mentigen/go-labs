@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Mentigen/go-labs/internal/consumer/tripcommands"
+	"github.com/Mentigen/go-labs/internal/infra/retry"
 )
 
 //go:generate go tool mockgen -source ${GOFILE} -destination mocks_test.go -package ${GOPACKAGE}
@@ -33,6 +34,7 @@ type Config struct {
 }
 
 type Broker struct {
+	retry      retry.Policy
 	cfg        Config
 	client     *kgo.Client
 	creator    tripcommands.Creator
@@ -55,6 +57,7 @@ type Broker struct {
 func New(
 	ctx context.Context,
 	cfg Config,
+	policy retry.Policy,
 	creator tripcommands.Creator,
 	logger *slog.Logger,
 	tracer trace.TracerProvider,
@@ -64,6 +67,7 @@ func New(
 	base := context.WithoutCancel(ctx)
 	clientCtx, cancelClient := context.WithCancel(base)
 	b := &Broker{
+		retry:        policy,
 		cfg:          cfg,
 		creator:      creator,
 		logger:       logger,
@@ -84,6 +88,7 @@ func New(
 		kgo.OnPartitionsCallbackBlocked(b.requestRebalance),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.AllowIdempotentProduceCancellation(),
+		kgo.RecordRetries(0),
 	)
 	if err != nil {
 		cancelClient()

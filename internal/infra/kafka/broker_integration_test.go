@@ -34,11 +34,12 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/Mentigen/go-labs/internal/config"
-	"github.com/Mentigen/go-labs/internal/domain/trip"
 	"github.com/Mentigen/go-labs/internal/infra/postgres"
 	"github.com/Mentigen/go-labs/internal/infra/postgres/transaction"
+	"github.com/Mentigen/go-labs/internal/infra/retry"
 	"github.com/Mentigen/go-labs/internal/infra/telemetry"
 	"github.com/Mentigen/go-labs/internal/infra/triphash"
+	"github.com/Mentigen/go-labs/internal/model"
 	tripstore "github.com/Mentigen/go-labs/internal/repository/trip"
 	"github.com/Mentigen/go-labs/internal/usecase/trip/create"
 )
@@ -149,7 +150,7 @@ func setupReplay(t *testing.T, ctx context.Context, drivers ...uuid.UUID) replay
 	creator := create.New(repo, triphash.Hasher{}, tx, metrics, slog.Default(), time.Now, uuid.New)
 
 	newBroker := func() *Broker {
-		broker, err := New(ctx, cfg, creator, slog.Default(), tracer, meters, propagator)
+		broker, err := New(ctx, cfg, retry.Policy{}, creator, slog.Default(), tracer, meters, propagator)
 		require.NoError(t, err)
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -350,7 +351,7 @@ func TestPartitionReplayAndDrain(t *testing.T) {
 	require.NoError(t, err)
 	tx := transaction.NewManager(pool, tracer.Tracer("test"), cfg.Timeout)
 	creator := create.New(tripstore.New(pool, cfg.Timeout), triphash.Hasher{}, tx, metrics, slog.Default(), time.Now, uuid.New)
-	b, err := New(ctx, cfg, creator, slog.Default(), tracer, meters, propagation.TraceContext{})
+	b, err := New(ctx, cfg, retry.Policy{}, creator, slog.Default(), tracer, meters, propagation.TraceContext{})
 	require.NoError(t, err)
 	var firstAttempts atomic.Int32
 	var advanced atomic.Bool
@@ -431,8 +432,8 @@ func TestPublishTimeoutCountsFailedEvent(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer listener.Close()
-	cfg := Config{Brokers: []string{listener.Addr().String()}, EventsTopic: "events", CommandsTopic: testCommands, Group: "test", Timeout: 100 * time.Millisecond}
-	broker, err := New(t.Context(), cfg, nil, slog.Default(), sdktrace.NewTracerProvider(), meters, propagation.TraceContext{})
+	cfg := Config{Brokers: []string{listener.Addr().String()}, EventsTopic: testEvents, CommandsTopic: testCommands, Group: "test", Timeout: 100 * time.Millisecond}
+	broker, err := New(t.Context(), cfg, retry.Policy{}, nil, slog.Default(), sdktrace.NewTracerProvider(), meters, propagation.TraceContext{})
 	require.NoError(t, err)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -440,7 +441,7 @@ func TestPublishTimeoutCountsFailedEvent(t *testing.T) {
 		require.NoError(t, broker.Stop(ctx))
 	}()
 	now := time.Now().UTC()
-	require.Error(t, broker.PublishCompleted(t.Context(), trip.Trip{ID: uuid.New(), FinishedAt: &now}))
+	require.Error(t, broker.Publish(t.Context(), model.Event{ID: uuid.New(), TripID: uuid.New(), Type: "trip.completed", Payload: []byte("{}")}))
 	require.Less(t, time.Since(now), 2*time.Second)
 	var rm metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(t.Context(), &rm))

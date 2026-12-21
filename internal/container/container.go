@@ -15,6 +15,7 @@ import (
 
 	"github.com/Mentigen/go-labs/internal/config"
 	"github.com/Mentigen/go-labs/internal/domain/trip"
+	"github.com/Mentigen/go-labs/internal/gateway/push"
 	tripgrpc "github.com/Mentigen/go-labs/internal/grpc"
 	httpserver "github.com/Mentigen/go-labs/internal/http"
 	"github.com/Mentigen/go-labs/internal/http/health"
@@ -25,8 +26,10 @@ import (
 	"github.com/Mentigen/go-labs/internal/infra/kafka"
 	"github.com/Mentigen/go-labs/internal/infra/postgres"
 	"github.com/Mentigen/go-labs/internal/infra/postgres/transaction"
+	"github.com/Mentigen/go-labs/internal/infra/retry"
 	"github.com/Mentigen/go-labs/internal/infra/telemetry"
 	"github.com/Mentigen/go-labs/internal/infra/triphash"
+	outboxstore "github.com/Mentigen/go-labs/internal/repository/outbox"
 	triprepository "github.com/Mentigen/go-labs/internal/repository/trip"
 	"github.com/Mentigen/go-labs/internal/usecase/position/list"
 	"github.com/Mentigen/go-labs/internal/usecase/position/save"
@@ -34,6 +37,7 @@ import (
 	createusecase "github.com/Mentigen/go-labs/internal/usecase/trip/create"
 	finishusecase "github.com/Mentigen/go-labs/internal/usecase/trip/finish"
 	getusecase "github.com/Mentigen/go-labs/internal/usecase/trip/get"
+	"github.com/Mentigen/go-labs/internal/worker/outbox"
 	"github.com/Mentigen/go-labs/internal/worker/positions"
 )
 
@@ -43,14 +47,16 @@ type Container struct {
 	Logger *slog.Logger
 	Server *http.Server
 
-	pool      *pgxpool.Pool
-	telemetry *telemetry.Telemetry
-	positions *positions.Pool
-	push      pushGateway
-	GRPC      *grpc.Server
-	watch     *watch.Service
-	broker    *kafka.Broker
-	stopPoll  context.CancelFunc
+	pool       *pgxpool.Pool
+	telemetry  *telemetry.Telemetry
+	positions  *positions.Pool
+	push       pushGateway
+	GRPC       *grpc.Server
+	watch      *watch.Service
+	broker     *kafka.Broker
+	stopPoll   context.CancelFunc
+	publisher  *outbox.Publisher
+	outboxDone chan struct{}
 }
 
 func New(ctx context.Context, cfg config.Config) (*Container, error) {
@@ -61,6 +67,18 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		return nil, fmt.Errorf("set up telemetry: %w", err)
 	}
 
+	policy, err := retry.New(cfg.Retry, otel.MeterProvider)
+	if err != nil {
+		_ = otel.Shutdown(ctx)
+		return nil, err
+	}
+
+	guard, err := push.NewGuard(cfg.Push, policy, otel.MeterProvider)
+	if err != nil {
+		_ = otel.Shutdown(ctx)
+		return nil, err
+	}
+
 	pool, err := newPool(ctx, cfg.Database, otel)
 	if err != nil {
 		_ = otel.Shutdown(ctx)
@@ -69,7 +87,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 
 	repository := triprepository.New(pool, cfg.Database.QueryTimeout)
 	txManager := transaction.NewManager(pool, otel.TracerProvider.Tracer(transactionTracerName), cfg.Database.QueryTimeout)
-	worker, gateway, saver, err := newPositions(cfg.Positions, logger, repository, txManager, otel)
+	worker, gateway, saver, err := newPositions(cfg.Positions, guard, logger, repository, txManager, otel)
 	if err != nil {
 		pool.Close()
 		_ = otel.Shutdown(ctx)
@@ -77,7 +95,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	}
 
 	c := &Container{Logger: logger, pool: pool, positions: worker, push: gateway, telemetry: otel}
-	if err := c.servers(ctx, cfg, repository, txManager, saver); err != nil {
+	if err := c.servers(ctx, cfg, policy, repository, txManager, saver); err != nil {
 		if c.broker != nil {
 			_ = c.broker.Stop(ctx)
 		}
@@ -91,6 +109,11 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	c.stopPoll = stopPoll
 	c.broker.Start(pollCtx)
+	c.outboxDone = make(chan struct{})
+	go func() {
+		defer close(c.outboxDone)
+		c.publisher.Run(pollCtx)
+	}()
 	worker.Start(context.WithoutCancel(ctx))
 	return c, nil
 }
@@ -122,6 +145,12 @@ func (c *Container) Shutdown(ctx context.Context) error {
 	}
 
 	c.push.Close()
+	select {
+	case <-c.outboxDone:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
 	if err := c.broker.Stop(ctx); err != nil {
 		return err
 	}
@@ -182,13 +211,17 @@ func newPool(ctx context.Context, cfg config.DatabaseConfig, otel *telemetry.Tel
 	return pool, nil
 }
 
+type finishTrip func(context.Context, uuid.UUID) (trip.Trip, error)
+
+func (f finishTrip) Execute(ctx context.Context, id uuid.UUID) (trip.Trip, error) { return f(ctx, id) }
+
 type savePosition func(context.Context, uuid.UUID, trip.PositionInput) (trip.Position, error)
 
 func (s savePosition) Execute(ctx context.Context, id uuid.UUID, input trip.PositionInput) (trip.Position, error) {
 	return s(ctx, id, input)
 }
 
-func (c *Container) servers(ctx context.Context, cfg config.Config, repository *triprepository.Repository, txManager *transaction.Manager, saver *save.Usecase) error {
+func (c *Container) servers(ctx context.Context, cfg config.Config, policy retry.Policy, repository *triprepository.Repository, txManager *transaction.Manager, saver *save.Usecase) error {
 	logger, otel := c.Logger, c.telemetry
 	tripMetrics, err := telemetry.NewTripMetrics(otel.MeterProvider)
 	if err != nil {
@@ -208,15 +241,21 @@ func (c *Container) servers(ctx context.Context, cfg config.Config, repository *
 
 	lister := list.New(repository)
 	c.watch = watch.New(cfg.WatchDrainTimeout, getUsecase.Execute, saver.Execute, finishUsecase.Execute)
-	broker, err := kafka.New(ctx, kafka.Config(cfg.Broker), createUsecase, logger,
+	broker, err := kafka.New(ctx, kafka.Config(cfg.Broker), policy, createUsecase, logger,
 		otel.TracerProvider, otel.MeterProvider, otel.Propagator)
 	if err != nil {
 		return fmt.Errorf("configure broker: %w", err)
 	}
 
 	c.broker = broker
+	store := outboxstore.New(c.pool, otel.TracerProvider.Tracer("tripgo.outbox"), cfg.Database.QueryTimeout, cfg.Broker.Timeout)
+	c.publisher, err = outbox.New(cfg.Outbox, cfg.Retry, store, broker.Publish, logger, otel.MeterProvider)
+	if err != nil {
+		return fmt.Errorf("configure outbox: %w", err)
+	}
+
 	savePoint := savePosition(c.watch.Save)
-	finish := finishusecase.WithPublication(c.watch.Finish, broker)
+	finish := finishTrip(c.watch.Finish)
 	c.GRPC, err = tripgrpc.New(createUsecase, getUsecase, finish, savePoint, lister, c.watch, logger, otel)
 	if err != nil {
 		return err

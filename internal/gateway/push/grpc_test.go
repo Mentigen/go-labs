@@ -49,7 +49,7 @@ func newPushGateway(t *testing.T, timeout time.Duration, server pushServer) (*pu
 	traces := sdktrace.NewTracerProvider()
 	t.Cleanup(func() { require.NoError(t, meters.Shutdown(context.Background())) })
 	t.Cleanup(func() { require.NoError(t, traces.Shutdown(context.Background())) })
-	gateway, err := push.NewGRPC(listener.Addr().String(), timeout, traces, meters, propagation.TraceContext{})
+	gateway, err := push.NewGRPC(listener.Addr().String(), singleAttempt(t), timeout, traces, meters, propagation.TraceContext{})
 	require.NoError(t, err)
 	t.Cleanup(gateway.Close)
 	return gateway, reader

@@ -11,10 +11,6 @@ import (
 //go:generate go tool mockgen -source ${GOFILE} -destination mocks_test.go -package ${GOPACKAGE}_test
 
 type (
-	completionPublisher interface {
-		PublishCompleted(context.Context, tripdomain.Trip) error
-	}
-
 	logger interface {
 		InfoContext(ctx context.Context, msg string, args ...any)
 	}
@@ -22,6 +18,7 @@ type (
 	tripRepository interface {
 		GetByIDForUpdate(ctx context.Context, tripID uuid.UUID) (tripdomain.Trip, error)
 		Finish(ctx context.Context, trip tripdomain.Trip) error
+		EnqueueCompleted(ctx context.Context, trip tripdomain.Trip) error
 		AddCompletedHistory(ctx context.Context, tripID uuid.UUID) error
 	}
 

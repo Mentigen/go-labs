@@ -54,6 +54,10 @@ func (u *Usecase) Execute(ctx context.Context, tripID uuid.UUID) (tripdomain.Tri
 			return err
 		}
 
+		if err := u.repository.EnqueueCompleted(ctx, trip); err != nil {
+			return err
+		}
+
 		finished = trip
 
 		return nil

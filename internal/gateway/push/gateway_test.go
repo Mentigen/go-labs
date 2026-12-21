@@ -11,12 +11,15 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
+	"github.com/Mentigen/go-labs/internal/config"
 	"github.com/Mentigen/go-labs/internal/gateway/push"
 	pushapi "github.com/Mentigen/go-labs/internal/generated/push"
+	"github.com/Mentigen/go-labs/internal/infra/retry"
 )
 
 func TestRequestPosition(t *testing.T) {
@@ -97,8 +100,15 @@ func newGateway(t *testing.T, timeout time.Duration, requestID uuid.UUID, handle
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	gateway, err := push.New(server.URL, timeout, noop.NewTracerProvider(), propagation.TraceContext{}, func() uuid.UUID { return requestID })
+	gateway, err := push.New(server.URL, singleAttempt(t), timeout, noop.NewTracerProvider(), propagation.TraceContext{}, func() uuid.UUID { return requestID })
 	require.NoError(t, err)
 	t.Cleanup(gateway.Close)
 	return gateway
+}
+
+func singleAttempt(t *testing.T) *push.Guard {
+	t.Helper()
+	g, err := push.NewGuard(config.PushLimits{RPS: 10, Burst: 10, Failures: 5}, retry.Policy{Config: retry.Config{MaxAttempts: 1}}, metricnoop.NewMeterProvider())
+	require.NoError(t, err)
+	return g
 }

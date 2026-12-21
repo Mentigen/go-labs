@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"runtime/debug"
 	"sync/atomic"
@@ -34,6 +35,7 @@ const (
 )
 
 type Telemetry struct {
+	transport      *http.Transport
 	TracerProvider *sdktrace.TracerProvider
 	MeterProvider  *sdkmetric.MeterProvider
 	Propagator     propagation.TextMapPropagator
@@ -48,7 +50,11 @@ func Setup(ctx context.Context, cfg config.TelemetryConfig, logger *slog.Logger)
 		return nil, fmt.Errorf("create telemetry resource: %w", err)
 	}
 
-	traceExporter, metricExporter, err := newExporters(ctx, cfg.Protocol)
+	var transport *http.Transport
+	if cfg.Protocol != config.ProtocolGRPC {
+		transport = http.DefaultTransport.(*http.Transport).Clone()
+	}
+	traceExporter, metricExporter, err := newExporters(ctx, cfg.Protocol, transport)
 	if err != nil {
 		return nil, err
 	}
@@ -66,6 +72,7 @@ func Setup(ctx context.Context, cfg config.TelemetryConfig, logger *slog.Logger)
 	)
 
 	return &Telemetry{
+		transport:      transport,
 		TracerProvider: tracerProvider,
 		MeterProvider:  meterProvider,
 		ReportError:    report,
@@ -77,6 +84,10 @@ func Setup(ctx context.Context, cfg config.TelemetryConfig, logger *slog.Logger)
 }
 
 func (t *Telemetry) Shutdown(ctx context.Context) error {
+	if t.transport != nil {
+		defer t.transport.CloseIdleConnections()
+	}
+
 	return errors.Join(
 		t.TracerProvider.Shutdown(ctx),
 		t.MeterProvider.Shutdown(ctx),
@@ -94,6 +105,7 @@ func metricReaderOptions() []sdkmetric.PeriodicReaderOption {
 func newExporters(
 	ctx context.Context,
 	protocol string,
+	transport *http.Transport,
 ) (sdktrace.SpanExporter, sdkmetric.Exporter, error) {
 	if protocol == config.ProtocolGRPC {
 		traceExporter, err := otlptracegrpc.New(ctx)
@@ -110,12 +122,13 @@ func newExporters(
 		return traceExporter, metricExporter, nil
 	}
 
-	traceExporter, err := otlptracehttp.New(ctx)
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	traceExporter, err := otlptracehttp.New(ctx, otlptracehttp.WithHTTPClient(client))
 	if err != nil {
 		return nil, nil, fmt.Errorf("create http trace exporter: %w", err)
 	}
 
-	metricExporter, err := otlpmetrichttp.New(ctx)
+	metricExporter, err := otlpmetrichttp.New(ctx, otlpmetrichttp.WithHTTPClient(client))
 	if err != nil {
 		_ = traceExporter.Shutdown(ctx)
 		return nil, nil, fmt.Errorf("create http metric exporter: %w", err)

@@ -6,6 +6,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/Mentigen/go-labs/internal/infra/retry"
 )
 
 const (
@@ -22,6 +24,9 @@ type HTTPTimeouts struct {
 }
 
 type Config struct {
+	Retry             retry.Config
+	Push              PushLimits
+	Outbox            OutboxConfig
 	WatchDrainTimeout time.Duration
 	GRPCAddr          string
 	Broker            BrokerConfig
@@ -100,7 +105,7 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	return Config{
+	cfg := Config{
 		GRPCAddr:          grpcAddr,
 		Broker:            broker,
 		WatchDrainTimeout: drainTimeout,
@@ -111,7 +116,12 @@ func Load() (Config, error) {
 		Database:          database,
 		Telemetry:         telemetry,
 		Positions:         positions,
-	}, nil
+	}
+	if err := cfg.loadResilience(); err != nil {
+		return Config{}, err
+	}
+
+	return cfg, nil
 }
 
 func loadLogLevel() (slog.Level, error) {

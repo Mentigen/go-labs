@@ -21,22 +21,23 @@ type pushGateway interface {
 	Close()
 }
 
-func newGateway(cfg config.PositionsConfig, otel *telemetry.Telemetry) (pushGateway, error) {
+func newGateway(cfg config.PositionsConfig, guard *push.Guard, otel *telemetry.Telemetry) (pushGateway, error) {
 	if cfg.PushGRPCAddr != "" {
-		return push.NewGRPC(cfg.PushGRPCAddr, cfg.RequestTimeout, otel.TracerProvider, otel.MeterProvider, otel.Propagator)
+		return push.NewGRPC(cfg.PushGRPCAddr, guard, cfg.RequestTimeout, otel.TracerProvider, otel.MeterProvider, otel.Propagator)
 	}
 
-	return push.New(cfg.PushURL, cfg.RequestTimeout, otel.TracerProvider, otel.Propagator, uuid.New)
+	return push.New(cfg.PushURL, guard, cfg.RequestTimeout, otel.TracerProvider, otel.Propagator, uuid.New)
 }
 
 func newPositions(
 	cfg config.PositionsConfig,
+	guard *push.Guard,
 	logger *slog.Logger,
 	repo *triprepository.Repository,
 	tx *transaction.Manager,
 	otel *telemetry.Telemetry,
 ) (*positions.Pool, pushGateway, *save.Usecase, error) {
-	gateway, err := newGateway(cfg, otel)
+	gateway, err := newGateway(cfg, guard, otel)
 	if err != nil {
 		return nil, nil, nil, err
 	}

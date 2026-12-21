@@ -82,6 +82,7 @@ func TestExecute(t *testing.T) {
 				f.repository.EXPECT().GetByIDForUpdate(txCtx, tripID).Return(active, nil)
 				f.repository.EXPECT().Finish(txCtx, completed).Return(nil)
 				f.repository.EXPECT().AddCompletedHistory(txCtx, tripID).Return(nil)
+				f.repository.EXPECT().EnqueueCompleted(txCtx, completed).Return(nil)
 				f.metrics.EXPECT().TripCompleted(gomock.Any())
 				f.logger.EXPECT().InfoContext(gomock.Any(), "trip completed", "trip_id", tripID.String())
 			},
@@ -123,7 +124,18 @@ func TestExecute(t *testing.T) {
 			wantErr: errStorage,
 		},
 		{
-			name: "commit fails after saving history",
+			name: "outbox write fails before commit",
+			setup: func(f *fixture) {
+				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
+				f.repository.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(active, nil)
+				f.repository.EXPECT().Finish(gomock.Any(), completed).Return(nil)
+				f.repository.EXPECT().AddCompletedHistory(gomock.Any(), tripID).Return(nil)
+				f.repository.EXPECT().EnqueueCompleted(gomock.Any(), completed).Return(errStorage)
+			},
+			wantErr: errStorage,
+		},
+		{
+			name: "commit fails after saving event",
 			setup: func(f *fixture) {
 				f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
 					if err := fn(ctx); err != nil {
@@ -134,6 +146,7 @@ func TestExecute(t *testing.T) {
 				f.repository.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(active, nil)
 				f.repository.EXPECT().Finish(gomock.Any(), completed).Return(nil)
 				f.repository.EXPECT().AddCompletedHistory(gomock.Any(), tripID).Return(nil)
+				f.repository.EXPECT().EnqueueCompleted(gomock.Any(), completed).Return(nil)
 			},
 			wantErr: errStorage,
 		},
